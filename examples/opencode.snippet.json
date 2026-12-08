@@ -1,0 +1,9 @@
+{
+  "mcp": {
+    "teamwork": {
+      "type": "local",
+      "command": ["node", "/path/ke/teamwork-mcp/src/server.mjs"],
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "teamwork-mcp",
+  "version": "1.0.0",
+  "description": "MCP server teamwork untuk OpenCode: antrean giliran antar-sesi + deteksi device Android bebas (termasuk sesi selesai yang aplikasinya tertinggal di foreground).",
+  "type": "module",
+  "main": "src/server.mjs",
+  "bin": {
+    "teamwork-mcp": "./src/server.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node test/smoke.mjs"
+  },
+  "keywords": ["mcp", "opencode", "teamwork", "android", "adb"],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
