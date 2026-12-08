@@ -1,4 +1,4 @@
-# teamwork — MCP Server Giliran Perangkat untuk OpenCode
+# teamwork — MCP Engine untuk OpenCode (giliran + kontrol device + skills + plugins)
 
 Satu HP Android dipakai bergantian oleh banyak sesi OpenCode. Masalahnya:
 sesi yang selesai bekerja sering **tidak kembali ke home screen** —
@@ -7,9 +7,13 @@ berikutnya yang hanya melihat foreground akan mengira device masih sibuk
 dan menunggu lama, padahal sesi sebelumnya sudah selesai.
 
 Server MCP `teamwork` menyelesaikan itu: semua sesi mendapat tool yang
-sama untuk (1) mengambil/melepas giliran lewat lock file bersama, dan
+sama untuk (1) mengambil/melepas giliran lewat lock file bersama,
 (2) **mengecek sendiri** apakah device benar-benar masih dipegang —
-dengan empat sinyal sekaligus — sebelum mulai bekerja.
+dengan empat sinyal sekaligus — sebelum mulai bekerja,
+(3) mengendalikan device lewat tool tap/swipe/drag/launch yang **terjaga**:
+ditolak otomatis bila device sedang dipegang sesi lain atau aktif
+disentuh, (4) membaca registry skill user-level yang terpasang, dan
+(5) membaca daftar plugin + MCP server yang terdaftar di config.
 
 Tanpa dependensi. Node.js ≥ 18 saja. Transport stdio (JSON-RPC MCP).
 
@@ -58,6 +62,34 @@ instruksi manusia yang hadir.
 | `teamwork_release` | Lepas lock milik sendiri. Untuk `device`, ikut mengirim HOME ke HP agar sesi berikutnya mulai dari home screen. |
 | `teamwork_wait_free` | Blok sampai device bebas menurut sinyal-sinyal di atas, lalu return beserta bukti (`evidence`) poll terakhir. Read-only terhadap device (tidak pernah mengirim input). |
 
+### Kontrol device (terjaga)
+
+Semua tool kontrol wajib mengirim `owner` dan melewati guard yang sama:
+lolos bila `owner` memegang lock `device`, atau device terbukti bebas;
+ditolak terstruktur (`{refused: true, reason, evidence}`) bila dipegang
+sesi lain, tidak ada device, atau sedang aktif disentuh (verdict
+`busy-*`). Satu-satunya jalan pintas: `force: true`, khusus atas
+perintah eksplisit operator yang hadir.
+
+| Tool | Fungsi |
+|---|---|
+| `teamwork_tap` | Tap `(x, y)`. |
+| `teamwork_swipe` | Swipe `(x1,y1) → (x2,y2)`, durasi ms (default 600). |
+| `teamwork_drag` | Drag-and-drop (untuk slider/thumb), default 1200 ms. |
+| `teamwork_keyevent` | Keyevent dari allowlist: BACK, HOME, ENTER, APP_SWITCH, MENU, VOLUME_UP/DOWN, MUTE, DEL, TAB, ESCAPE, SPACE. |
+| `teamwork_launch` | Buka aplikasi (`package` wajib; `activity` opsional, default di-resolve ke launcher activity, fallback `monkey`). |
+| `teamwork_screenshot` | Screenshot PNG sebagai konten gambar MCP. Read-only, tanpa guard — hati-hati privasi layar pemilik. |
+| `teamwork_ui_dump` | UI hierarchy yang sudah di-parse: node berteks/deskripsi/klik + bounds + titik tengah. Untuk memetakan koordinat sebelum tap. Read-only. |
+
+### Skills & plugins (registry read-only)
+
+| Tool | Fungsi |
+|---|---|
+| `teamwork_skills_list` | Semua skill user-level: `~/.config/opencode/skills`, `~/.agents/skills`, `.opencode/skills` workspace — id, nama & deskripsi frontmatter, path `SKILL.md`. |
+| `teamwork_skill_get` | Isi satu skill berdasarkan id folder/nama. Dibatasi root yang dikenal + `realpath` (anti path traversal), maks 100.000 karakter. |
+| `teamwork_plugins_list` | Entri `plugins` di config global, nama MCP server terdaftar, dan file di folder `plugins` user/workspace. |
+| `teamwork_plugin_get` | Isi satu file plugin berdasarkan nama (dengan/tanpa ekstensi). |
+
 Format lock file sama persis dengan `cli.cjs` teamwork yang sudah ada
 (`{resource, owner, since, ttl}` di `~/.opencode/teamwork/locks/`), jadi
 MCP ini, CLI lama, dan skill `teamwork` bisa saling membaca state yang sama.
@@ -96,13 +128,15 @@ Variabel lingkungan (semua opsional):
    sesi sebagai `owner`. Di mode teamwork (`mode: true`) langkah ini wajib.
 3. Bila foreground sibuk: `teamwork_wait_free`. Sambil menunggu, kerjakan
    hal lain yang tidak menyentuh device — menunggu bukan berhenti.
-4. Kerjakan tugas di device.
+4. Kerjakan tugas di device — pakai `teamwork_tap`/`swipe`/`drag`/`launch`
+   (guard otomatis), `teamwork_ui_dump` untuk memetakan layar, dan
+   `teamwork_screenshot` untuk melihat hasil.
 5. `teamwork_release` — lock lepas, HP kembali ke home screen.
 
 ## Pengembangan
 
 ```bash
-npm test          # smoke test stdio: initialize → tools/list → teamwork_status
+npm test          # smoke test stdio: initialize → tools/list (16 tool) → status/skills/plugins + guard tap
 node src/server.mjs   # jalan manual (menunggu JSON-RPC di stdin)
 ```
 

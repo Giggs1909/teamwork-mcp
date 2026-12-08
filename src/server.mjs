@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 
 const SERVER_NAME = "teamwork";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const PROTOCOL = "2024-11-05";
 const TTL_MS = 900000;
 const ROOT = process.env.TEAMWORK_HOME || path.join(os.homedir(), ".opencode", "teamwork");
@@ -212,6 +212,130 @@ async function snapshot(idleFreeSec = 180) {
   };
 }
 
+// ------------------------------------------------- skills & plugins
+const SKILL_ROOTS = [
+  path.join(os.homedir(), ".config", "opencode", "skills"),
+  path.join(os.homedir(), ".agents", "skills"),
+  path.join(process.cwd(), ".opencode", "skills"),
+];
+const PLUGIN_DIRS = [
+  path.join(os.homedir(), ".config", "opencode", "plugins"),
+  path.join(os.homedir(), ".opencode", "plugins"),
+  path.join(process.cwd(), ".opencode", "plugins"),
+];
+function parseSkillFile(file) {
+  const text = fs.readFileSync(file, "utf8");
+  let name = "", description = "";
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (m) {
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = line.match(/^([A-Za-z_-]+):\s*(.*)$/);
+      if (!kv) continue;
+      if (kv[1] === "name") name = kv[2].trim();
+      else if (kv[1] === "description") description = kv[2].trim();
+    }
+  }
+  return { name, description };
+}
+function listSkills() {
+  const out = [];
+  for (const root of [...new Set(SKILL_ROOTS)]) {
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const file = path.join(root, entry.name, "SKILL.md");
+        if (fs.existsSync(file)) {
+          const meta = parseSkillFile(file);
+          out.push({ id: entry.name, name: meta.name || entry.name, description: meta.description, path: file, root });
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        const file = path.join(root, entry.name);
+        const meta = parseSkillFile(file);
+        out.push({ id: entry.name.replace(/\.md$/, ""), name: meta.name || entry.name, description: meta.description, path: file, root });
+      }
+    }
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+function getSkill(id) {
+  const found = listSkills().find((s) => s.id === id || s.name === id);
+  if (!found) throw new Error(`skill tidak ditemukan: ${id}`);
+  const real = fs.realpathSync(found.path);
+  const realRoot = fs.realpathSync(found.root);
+  if (!real.startsWith(realRoot)) throw new Error("path skill di luar root yang diizinkan");
+  const content = fs.readFileSync(real, "utf8").slice(0, 100000);
+  return { id: found.id, name: found.name, description: found.description, path: real, content };
+}
+function listPlugins() {
+  const cfgPath = path.join(os.homedir(), ".config", "opencode", "opencode.json");
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+  const configPlugins = Array.isArray(cfg.plugins)
+    ? cfg.plugins.map((p) => (typeof p === "string" ? p : JSON.stringify(p)))
+    : [];
+  const mcpServers = [];
+  if (cfg.mcp && typeof cfg.mcp === "object") {
+    for (const [k, v] of Object.entries(cfg.mcp)) {
+      if (k === "servers" && v && typeof v === "object") mcpServers.push(...Object.keys(v));
+      else mcpServers.push(k);
+    }
+  }
+  const pluginFiles = [];
+  for (const dir of [...new Set(PLUGIN_DIRS)]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile() && /\.(js|ts|mjs|json)$/.test(entry.name)) {
+        pluginFiles.push({ name: entry.name, path: path.join(dir, entry.name) });
+      }
+    }
+  }
+  return { configPlugins, mcpServers, pluginFiles };
+}
+function getPlugin(name) {
+  const listed = listPlugins();
+  const file = listed.pluginFiles.find(
+    (f) => f.name === name || f.name.replace(/\.[^.]+$/, "") === name
+  );
+  if (!file) {
+    const inConfig = listed.configPlugins.filter((p) => p.includes(name));
+    return { found: false, name, configEntries: inConfig, note: "tidak ada file plugin; hanya terdaftar di config" };
+  }
+  const real = fs.realpathSync(file.path);
+  const content = fs.readFileSync(real, "utf8").slice(0, 100000);
+  return { found: true, name: file.name, path: real, content };
+}
+
+// ---------------------------------------------------------- control guard
+async function guardControl(owner, force) {
+  const snap = await snapshot(180);
+  const deviceHolder = snap.holders.find((h) => h.resource === "device");
+  if (deviceHolder && owner && deviceHolder.owner === owner) {
+    return { ok: true, mode: "owner-holder", evidence: snap };
+  }
+  if (force) return { ok: true, mode: "forced", evidence: snap };
+  if (deviceHolder) {
+    return { ok: false, refused: true, reason: `device dipegang ${deviceHolder.owner}`, evidence: snap };
+  }
+  if (snap.verdict === "no-device") {
+    return { ok: false, refused: true, reason: "tidak ada device terhubung", evidence: snap };
+  }
+  if (snap.verdict === "busy-holder" || snap.verdict === "busy-active" || snap.verdict === "busy-grace") {
+    return {
+      ok: false, refused: true,
+      reason: `device belum bebas (${snap.verdict}: ${snap.reason}). Ambil giliran via teamwork_acquire / tunggu teamwork_wait_free, atau force=true hanya atas perintah eksplisit operator.`,
+      evidence: snap,
+    };
+  }
+  return { ok: true, mode: snap.verdict, evidence: snap };
+}
+function runAdbBuffer(args, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    execFile(ADB, args, { timeout: timeoutMs, windowsHide: true, encoding: "buffer", maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
+}
+const KEYEVENTS = new Set(["BACK", "HOME", "ENTER", "APP_SWITCH", "MENU", "VOLUME_UP", "VOLUME_DOWN", "MUTE", "DEL", "FORWARD_DEL", "TAB", "ESCAPE", "SPACE"]);
+
 // ---------------------------------------------------------------- tools
 const TOOLS = [
   {
@@ -262,7 +386,75 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "teamwork_tap",
+    description: "Tap di device. Terjaga: ditolak bila device dipegang sesi lain atau sedang aktif disentuh, kecuali owner adalah pemegang lock device atau force=true atas perintah eksplisit operator.",
+    inputSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, owner: { type: "string" }, force: { type: "boolean", default: false } }, required: ["x", "y", "owner"] },
+  },
+  {
+    name: "teamwork_swipe",
+    description: "Swipe/jari-menetap di device (input swipe). Guard sama seperti teamwork_tap.",
+    inputSchema: { type: "object", properties: { x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" }, durationMs: { type: "number", default: 600 }, owner: { type: "string" }, force: { type: "boolean", default: false } }, required: ["x1", "y1", "x2", "y2", "owner"] },
+  },
+  {
+    name: "teamwork_drag",
+    description: "Drag-and-drop di device (tahan, geser, lepas) untuk slider/thumb. Guard sama seperti teamwork_tap.",
+    inputSchema: { type: "object", properties: { x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" }, durationMs: { type: "number", default: 1200 }, owner: { type: "string" }, force: { type: "boolean", default: false } }, required: ["x1", "y1", "x2", "y2", "owner"] },
+  },
+  {
+    name: "teamwork_keyevent",
+    description: "Kirim keyevent (allowlist: BACK HOME ENTER APP_SWITCH MENU VOLUME_UP VOLUME_DOWN MUTE DEL TAB ESCAPE SPACE). Guard sama seperti teamwork_tap.",
+    inputSchema: { type: "object", properties: { key: { type: "string" }, owner: { type: "string" }, force: { type: "boolean", default: false } }, required: ["key", "owner"] },
+  },
+  {
+    name: "teamwork_launch",
+    description: "Buka aplikasi di device (package wajib; activity opsional, bila kosong di-resolve ke launcher activity). Guard sama seperti teamwork_tap.",
+    inputSchema: { type: "object", properties: { package: { type: "string" }, activity: { type: "string" }, owner: { type: "string" }, force: { type: "boolean", default: false } }, required: ["package", "owner"] },
+  },
+  {
+    name: "teamwork_screenshot",
+    description: "Screenshot device sebagai gambar PNG (read-only, tanpa guard). Hati-hati privasi: layar bisa berisi konten pribadi pemilik.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "teamwork_ui_dump",
+    description: "UI hierarchy device yang sudah di-parse: node berteks/deskripsi/klik beserta bounds dan tengahnya. Read-only, tanpa guard. Cocok untuk memetakan koordinat sebelum tap.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "teamwork_skills_list",
+    description: "Daftar semua skill user-level yang terpasang (dari ~/.config/opencode/skills, ~/.agents/skills, .opencode/skills workspace) beserta nama, deskripsi, dan path SKILL.md-nya.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "teamwork_skill_get",
+    description: "Baca isi satu skill berdasarkan id folder atau nama di frontmatter. Dibatasi ke root skill yang dikenal (anti path traversal).",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
+    name: "teamwork_plugins_list",
+    description: "Daftar plugin OpenCode: entri config plugins, nama MCP server terdaftar di config global, dan file plugin di folder plugins user/workspace.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "teamwork_plugin_get",
+    description: "Baca isi satu file plugin berdasarkan nama file (dengan/tanpa ekstensi).",
+    inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+  },
 ];
+
+async function controlGate(args) {
+  const g = await guardControl(args.owner ? String(args.owner) : undefined, args.force === true);
+  if (!g.ok) return { refused: true, reason: g.reason, verdict: g.evidence?.verdict, evidence: g.evidence };
+  return g;
+}
+function decodeXml(s) {
+  return String(s || "")
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/g, "&");
+}
 
 async function callTool(name, args = {}) {
   args = args || {};
@@ -305,6 +497,105 @@ async function callTool(name, args = {}) {
         }
         await sleep(Math.min(intervalSec * 1000, Math.max(1000, deadline - Date.now())));
       }
+    }
+    case "teamwork_tap": {
+      const g = await controlGate(args);
+      if (g.refused) return g;
+      const out = await runAdb(["shell", "input", "tap", String(Math.round(Number(args.x))), String(Math.round(Number(args.y)))]);
+      return { done: true, tool: name, guard: g.mode, output: out.trim().slice(0, 500) };
+    }
+    case "teamwork_swipe": {
+      const g = await controlGate(args);
+      if (g.refused) return g;
+      const out = await runAdb(["shell", "input", "swipe",
+        String(Math.round(Number(args.x1))), String(Math.round(Number(args.y1))),
+        String(Math.round(Number(args.x2))), String(Math.round(Number(args.y2))),
+        String(Math.round(Number(args.durationMs ?? 600)))]);
+      return { done: true, tool: name, guard: g.mode, output: out.trim().slice(0, 500) };
+    }
+    case "teamwork_drag": {
+      const g = await controlGate(args);
+      if (g.refused) return g;
+      const out = await runAdb(["shell", "input", "draganddrop",
+        String(Math.round(Number(args.x1))), String(Math.round(Number(args.y1))),
+        String(Math.round(Number(args.x2))), String(Math.round(Number(args.y2))),
+        String(Math.round(Number(args.durationMs ?? 1200)))]);
+      return { done: true, tool: name, guard: g.mode, output: out.trim().slice(0, 500) };
+    }
+    case "teamwork_keyevent": {
+      const key = String(args.key || "").toUpperCase();
+      if (!KEYEVENTS.has(key)) throw new Error(`keyevent di luar allowlist: ${args.key}`);
+      const g = await controlGate(args);
+      if (g.refused) return g;
+      const out = await runAdb(["shell", "input", "keyevent", key]);
+      return { done: true, tool: name, key, guard: g.mode, output: out.trim().slice(0, 500) };
+    }
+    case "teamwork_launch": {
+      const g = await controlGate(args);
+      if (g.refused) return g;
+      const pkg = String(args.package);
+      let comp = "";
+      if (args.activity) {
+        comp = String(args.activity).includes("/") ? String(args.activity) : `${pkg}/${args.activity}`;
+      } else {
+        const resolved = await runAdb(["shell", "cmd", "package", "resolve-activity", "--brief", pkg]).catch(() => "");
+        const matches = [...resolved.matchAll(/([A-Za-z0-9_.]+\/[A-Za-z0-9_.$]+)/g)];
+        if (matches.length) comp = matches[matches.length - 1][1];
+      }
+      let out;
+      if (comp) {
+        out = await runAdb(["shell", "am", "start", "-n", comp], 30000);
+        return { done: true, tool: name, component: comp, guard: g.mode, output: out.trim().slice(0, 500) };
+      }
+      out = await runAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], 30000).catch((e) => String(e.message || e));
+      return { done: true, tool: name, via: "monkey-fallback", guard: g.mode, output: out.trim().slice(0, 500) };
+    }
+    case "teamwork_screenshot": {
+      const buf = await runAdbBuffer(["exec-out", "screencap", "-p"]);
+      if (!buf || buf.length === 0) throw new Error("screenshot kosong (device tidak terhubung?)");
+      return {
+        __mcpContent: [{ type: "image", data: buf.toString("base64"), mimeType: "image/png" }],
+        bytes: buf.length,
+      };
+    }
+    case "teamwork_ui_dump": {
+      const remote = `/sdcard/teamwork-ui-${process.pid}.xml`;
+      await runAdb(["shell", "uiautomator", "dump", remote], 30000);
+      let xml = "";
+      try { xml = await runAdb(["shell", "cat", remote]); } finally {
+        runAdb(["shell", "rm", "-f", remote]).catch(() => {});
+      }
+      const nodes = [];
+      for (const m of xml.matchAll(/<node[^>]*>/g)) {
+        const tag = m[0];
+        const attr = (k) => { const mm = tag.match(new RegExp(`${k}="([^"]*)"`)); return mm ? decodeXml(mm[1]) : ""; };
+        const text = attr("text"), desc = attr("content-desc");
+        const clickable = attr("clickable") === "true";
+        if (!text && !desc && !clickable) continue;
+        const bm = tag.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+        const b = bm ? { x1: +bm[1], y1: +bm[2], x2: +bm[3], y2: +bm[4] } : null;
+        nodes.push({
+          text, desc, clickable, class: attr("class"),
+          bounds: b ? { ...b, cx: Math.round((b.x1 + b.x2) / 2), cy: Math.round((b.y1 + b.y2) / 2) } : null,
+        });
+        if (nodes.length >= 300) break;
+      }
+      return { count: nodes.length, nodes };
+    }
+    case "teamwork_skills_list": {
+      const skills = listSkills();
+      return { count: skills.length, skills };
+    }
+    case "teamwork_skill_get": {
+      if (!args.id) throw new Error("id wajib diisi");
+      return getSkill(String(args.id));
+    }
+    case "teamwork_plugins_list": {
+      return listPlugins();
+    }
+    case "teamwork_plugin_get": {
+      if (!args.name) throw new Error("name wajib diisi");
+      return getPlugin(String(args.name));
     }
     default:
       throw new Error(`tool tidak dikenal: ${name}`);
@@ -354,10 +645,8 @@ async function handle(msg) {
       const args = params?.arguments || {};
       try {
         const result = await callTool(name, args);
-        send({
-          jsonrpc: "2.0", id,
-          result: { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] },
-        });
+        const content = result?.__mcpContent || [{ type: "text", text: JSON.stringify(result, null, 2) }];
+        send({ jsonrpc: "2.0", id, result: { content } });
       } catch (e) {
         send({
           jsonrpc: "2.0", id,

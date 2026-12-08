@@ -46,7 +46,12 @@ notify("notifications/initialized");
 
 const list = await rpc("tools/list", {});
 const names = (list.result?.tools || []).map((t) => t.name);
-for (const want of ["teamwork_status", "teamwork_peek", "teamwork_acquire", "teamwork_release", "teamwork_wait_free"]) {
+for (const want of [
+  "teamwork_status", "teamwork_peek", "teamwork_acquire", "teamwork_release", "teamwork_wait_free",
+  "teamwork_tap", "teamwork_swipe", "teamwork_drag", "teamwork_keyevent", "teamwork_launch",
+  "teamwork_screenshot", "teamwork_ui_dump",
+  "teamwork_skills_list", "teamwork_skill_get", "teamwork_plugins_list", "teamwork_plugin_get",
+]) {
   if (!names.includes(want)) throw new Error(`tool hilang: ${want}`);
 }
 console.log("tools:", names.join(", "));
@@ -58,6 +63,30 @@ if (typeof parsed.mode !== "boolean" || !Array.isArray(parsed.holders)) {
   throw new Error("format teamwork_status tidak sesuai: " + text);
 }
 console.log("status ok:", JSON.stringify({ mode: parsed.mode, holders: parsed.holders }));
+
+// Read-only registry calls (device-independent)
+const skills = await rpc("tools/call", { name: "teamwork_skills_list", arguments: {} });
+const skillsParsed = JSON.parse(skills.result?.content?.[0]?.text || "{}");
+if (!Array.isArray(skillsParsed.skills)) throw new Error("format teamwork_skills_list tidak sesuai");
+console.log("skills ok:", skillsParsed.count, "skill terpasang");
+
+const plugins = await rpc("tools/call", { name: "teamwork_plugins_list", arguments: {} });
+const pluginsParsed = JSON.parse(plugins.result?.content?.[0]?.text || "{}");
+if (!Array.isArray(pluginsParsed.mcpServers) || !Array.isArray(pluginsParsed.pluginFiles)) {
+  throw new Error("format teamwork_plugins_list tidak sesuai");
+}
+console.log("plugins ok:", JSON.stringify({ mcpServers: pluginsParsed.mcpServers, pluginFiles: pluginsParsed.pluginFiles.length }));
+
+// Guard: tap tanpa device/lock yang sah harus ditolak terstruktur, bukan crash
+const tap = await rpc("tools/call", { name: "teamwork_tap", arguments: { x: 1, y: 1, owner: "sesi-smoke" } });
+const tapParsed = JSON.parse(tap.result?.content?.[0]?.text || "{}");
+if (tapParsed.done === true) {
+  console.log("tap ok (device terhubung & bebas): guard lolos");
+} else if (tapParsed.refused === true) {
+  console.log("tap refused ok:", tapParsed.reason);
+} else {
+  throw new Error("respons teamwork_tap tidak sesuai: " + JSON.stringify(tapParsed));
+}
 
 proc.stdin.end();
 console.log("SMOKE OK");
