@@ -5,6 +5,8 @@
 ![language](https://img.shields.io/badge/engine-Rust-orange)
 ![protocol](https://img.shields.io/badge/MCP-stdio%20JSON--RPC-purple)
 
+> 🇬🇧 English version: [README-EN.md](README-EN.md)
+
 **MCP engine multi-agent untuk giliran device Android bersama** — antrean job FIFO, deteksi sesi-selesai, kontrol device terjaga, registry skill & plugin. Satu binary stdio untuk semua AI agent (OpenCode, Claude Code, Codex, Hermes, Antigravity CLI, omp, phi, dll.).
 
 ## Daftar isi
@@ -211,6 +213,12 @@ powershell -ExecutionPolicy Bypass -File test\smoke-rust.ps1
 ```
 
 Smoke test mengarahkan state ke folder temp (`TEAMWORK_HOME` sementara) sehingga antrean & lock aslimu tidak tersentuh.
+
+Uji konkurensi antrean multi-proses (5 server enqueue bersamaan, nol ticket boleh hilang):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
+```
 
 ## Troubleshooting
 

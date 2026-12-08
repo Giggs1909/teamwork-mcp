@@ -199,6 +199,12 @@ powershell -ExecutionPolicy Bypass -File test\smoke-rust.ps1
 
 The smoke test points state at a temp folder (`TEAMWORK_HOME` override) so your real queue & locks are never touched.
 
+Multi-process queue concurrency test (5 servers enqueueing at once, zero tickets may be lost):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
+```
+
 ## Troubleshooting
 
 - **`no-device`** — adb cannot find a device. Check `adb devices`, or set `ADB` to your adb path (e.g. from `winget install Google.PlatformTools`).
