@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SERVER_NAME: &str = "teamwork";
-const SERVER_VERSION: &str = "2.1.0";
+const SERVER_VERSION: &str = "3.0.0";
 const PROTOCOL_DEFAULT: &str = "2024-11-05";
 const LOCK_TTL_MS: u64 = 900_000;
 const TICKET_TTL_MS: u64 = 30 * 60 * 1000;
@@ -612,6 +612,61 @@ fn snapshot(st: &State, idle_free_sec: i64) -> Value {
     })
 }
 
+// ---------------------------------------------------------------- compact (hemat token)
+fn env_compact() -> bool {
+    std::env::var_os("TEAMWORK_COMPACT").is_some()
+}
+fn compact_enabled(args: &Value) -> bool {
+    args.get("compact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(env_compact)
+}
+fn mini_from_snapshot(snap: &Value) -> Value {
+    // bentuk ringkas dari snapshot/status: cukup verdict + fg + idle + stabil + owner + ukuran antrean
+    let pick = |p1: &str, p2: &str| {
+        snap.pointer(p1)
+            .or_else(|| snap.pointer(p2))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let holders: Vec<String> = snap
+        .get("holders")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| {
+                    h.get("owner")
+                        .and_then(|o| o.as_str())
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let queue_len = snap
+        .get("queue")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .or_else(|| {
+            snap.get("queueSize")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+        })
+        .unwrap_or(0);
+    let mut out = json!({
+        "verdict": snap.get("verdict").cloned().unwrap_or(Value::Null),
+        "reason": snap.get("reason").cloned().unwrap_or(Value::Null),
+        "fg": pick("/device/package", "/device/foreground/package"),
+        "idleSec": pick("/device/idleSec", "/device/foreground/idleSec"),
+        "stableSec": pick("/device/stableSec", "/device/foreground/stableSec"),
+        "holders": holders,
+        "queue": queue_len,
+    });
+    if let Some(mode) = snap.get("mode") {
+        out["mode"] = mode.clone();
+    }
+    out
+}
+
 // ---------------------------------------------------------------- acquire/release
 fn acquire_lock(st: &State, resource: &str, owner: &str, wait_sec: i64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(wait_sec.max(0) as u64);
@@ -691,6 +746,11 @@ enum Guard {
 }
 fn guard_control(st: &State, owner: Option<&str>, force: bool) -> Guard {
     let snap = snapshot(st, 180);
+    let evidence = if env_compact() {
+        mini_from_snapshot(&snap)
+    } else {
+        snap.clone()
+    };
     let holders = list_locks(st);
     let device_holder = holders
         .iter()
@@ -705,13 +765,13 @@ fn guard_control(st: &State, owner: Option<&str>, force: bool) -> Guard {
     }
     if let Some(h) = device_holder {
         return Guard::Refused(
-            json!({"refused": true, "reason": format!("device dipegang {}", h.owner), "verdict": snap.get("verdict"), "evidence": snap}),
+            json!({"refused": true, "reason": format!("device dipegang {}", h.owner), "verdict": snap.get("verdict"), "evidence": evidence}),
         );
     }
     let verdict = snap.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
     if verdict == "no-device" {
         return Guard::Refused(
-            json!({"refused": true, "reason": "tidak ada device terhubung", "verdict": verdict, "evidence": snap}),
+            json!({"refused": true, "reason": "tidak ada device terhubung", "verdict": verdict, "evidence": evidence}),
         );
     }
     if verdict.starts_with("busy") {
@@ -724,7 +784,7 @@ fn guard_control(st: &State, owner: Option<&str>, force: bool) -> Guard {
             "refused": true,
             "reason": format!("device belum bebas ({verdict}: {reason}). Ambil giliran via teamwork_acquire/teamwork_wait_turn, atau force=true hanya atas perintah eksplisit operator."),
             "verdict": verdict,
-            "evidence": snap,
+            "evidence": evidence,
         }));
     }
     Guard::Ok(verdict.to_string())
@@ -1040,15 +1100,15 @@ const KEYEVENTS: &[&str] = &[
 fn tools_list() -> Value {
     let ctrl = "Guard: wajib owner = pemegang lock device atau device terbukti bebas; ditolak otomatis bila dipegang sesi lain/aktif disentuh. force=true hanya atas perintah eksplisit operator.";
     json!([
-        {"name": "teamwork_status", "description": "Status antrean teamwork (mode, holder, antrean job) + snapshot device. Read-only. Panggil pertama sebelum kerja bersama.", "inputSchema": {"type": "object", "properties": {"includeDevice": {"type": "boolean", "default": true}}}},
-        {"name": "teamwork_peek", "description": "Intip device tanpa menyentuhnya: foreground, idle, verdict (free/free-idle/busy-holder/busy-active/busy-grace/no-device) + antrean. Read-only.", "inputSchema": {"type": "object", "properties": {"idleFreeSec": {"type": "number", "default": 180}}}},
+        {"name": "teamwork_status", "description": "Status antrean teamwork (mode, holder, antrean job) + snapshot device. Read-only. Panggil pertama sebelum kerja bersama. compact=true untuk balasan ringkas hemat token.", "inputSchema": {"type": "object", "properties": {"includeDevice": {"type": "boolean", "default": true}, "compact": {"type": "boolean", "description": "balasan ringkas hemat token"}}}},
+        {"name": "teamwork_peek", "description": "Intip device tanpa menyentuhnya: foreground, idle, verdict (free/free-idle/busy-holder/busy-active/busy-grace/no-device) + antrean. Read-only. compact=true untuk balasan ringkas hemat token.", "inputSchema": {"type": "object", "properties": {"idleFreeSec": {"type": "number", "default": 180}, "compact": {"type": "boolean", "description": "balasan ringkas hemat token"}}}},
         {"name": "teamwork_acquire", "description": "Ambil giliran resource (default device) dan antre bila perlu. Menghormati antrean job FIFO. TTL 15 menit.", "inputSchema": {"type": "object", "properties": {"resource": {"type": "string", "default": "device"}, "owner": {"type": "string"}, "waitSec": {"type": "number", "default": 900}}, "required": ["owner"]}},
         {"name": "teamwork_release", "description": "Lepas giliran milik sendiri. Untuk device langsung HOME (home=true default) agar sesi berikutnya mulai dari home screen.", "inputSchema": {"type": "object", "properties": {"resource": {"type": "string", "default": "device"}, "owner": {"type": "string"}, "force": {"type": "boolean", "default": false}, "home": {"type": "boolean", "default": true}}, "required": ["owner"]}},
         {"name": "teamwork_finish", "description": "Selesai kerja: lepas lock (device langsung HOME) + keluar dari antrean job sekaligus. Pakai ini saat tugasmu beres.", "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "resource": {"type": "string", "default": "device"}, "home": {"type": "boolean", "default": true}}, "required": ["owner"]}},
-        {"name": "teamwork_wait_free", "description": "Blok sampai device bebas (termasuk deteksi sesi selesai yang aplikasinya tertinggal di foreground). Read-only.", "inputSchema": {"type": "object", "properties": {"timeoutSec": {"type": "number", "default": 600}, "intervalSec": {"type": "number", "default": 15}, "idleFreeSec": {"type": "number", "default": 180}}}},
+        {"name": "teamwork_wait_free", "description": "Blok sampai device bebas (termasuk deteksi sesi selesai yang aplikasinya tertinggal di foreground). Read-only. compact=true untuk bukti ringkas.", "inputSchema": {"type": "object", "properties": {"timeoutSec": {"type": "number", "default": 600}, "intervalSec": {"type": "number", "default": 15}, "idleFreeSec": {"type": "number", "default": 180}, "compact": {"type": "boolean", "description": "bukti ringkas hemat token"}}}},
         {"name": "teamwork_enqueue", "description": "Masuk antrean job untuk resource (default device). Satu device, banyak job dari banyak sesi/agent — FIFO per resource. Lalu panggil teamwork_wait_turn dengan ticket yang kembali.", "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "agent": {"type": "string", "description": "Nama agent AI, mis. claude-code/codex/hermes/opencode/antigravity"}, "job": {"type": "string", "description": "Deskripsi singkat pekerjaan"}, "resource": {"type": "string", "default": "device"}}, "required": ["owner"]}},
-        {"name": "teamwork_wait_turn", "description": "Tunggu ticket antreanmu jadi giliran (front + lock bebas + device bebas), lalu lock device diambil otomatis untuk owner ticket. Ticket kedaluwarsa 30 menit.", "inputSchema": {"type": "object", "properties": {"ticket": {"type": "string"}, "timeoutSec": {"type": "number", "default": 600}, "intervalSec": {"type": "number", "default": 5}}, "required": ["ticket"]}},
-        {"name": "teamwork_queue_status", "description": "Lihat antrean job (posisi, owner, agent, job, lama menunggu) + holder saat ini.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "teamwork_wait_turn", "description": "Tunggu ticket antreanmu jadi giliran (front + lock bebas + device bebas), lalu lock device diambil otomatis untuk owner ticket. Ticket kedaluwarsa 30 menit. compact=true untuk bukti ringkas.", "inputSchema": {"type": "object", "properties": {"ticket": {"type": "string"}, "timeoutSec": {"type": "number", "default": 600}, "intervalSec": {"type": "number", "default": 5}, "compact": {"type": "boolean", "description": "bukti ringkas hemat token"}}, "required": ["ticket"]}},
+        {"name": "teamwork_queue_status", "description": "Lihat antrean job (posisi, owner, agent, job, lama menunggu) + holder saat ini. compact=true untuk balasan ringkas.", "inputSchema": {"type": "object", "properties": {"compact": {"type": "boolean", "description": "balasan ringkas hemat token"}}}},
         {"name": "teamwork_dequeue", "description": "Keluar dari antrean berdasarkan ticket atau owner.", "inputSchema": {"type": "object", "properties": {"ticket": {"type": "string"}, "owner": {"type": "string"}}}},
         {"name": "teamwork_tap", "description": format!("Tap (x,y) di device. {ctrl}"), "inputSchema": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "owner": {"type": "string"}, "force": {"type": "boolean", "default": false}}, "required": ["x", "y", "owner"]}},
         {"name": "teamwork_swipe", "description": format!("Swipe (x1,y1)->(x2,y2) ms. {ctrl}"), "inputSchema": {"type": "object", "properties": {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"}, "durationMs": {"type": "number", "default": 600}, "owner": {"type": "string"}, "force": {"type": "boolean", "default": false}}, "required": ["x1", "y1", "x2", "y2", "owner"]}},
@@ -1057,7 +1117,7 @@ fn tools_list() -> Value {
         {"name": "teamwork_launch", "description": format!("Buka aplikasi (package wajib; activity opsional, default launcher activity). {ctrl}"), "inputSchema": {"type": "object", "properties": {"package": {"type": "string"}, "activity": {"type": "string"}, "owner": {"type": "string"}, "force": {"type": "boolean", "default": false}}, "required": ["package", "owner"]}},
         {"name": "teamwork_screenshot", "description": "Screenshot PNG sebagai gambar MCP. Read-only, tanpa guard — hati-hati privasi layar pemilik.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "teamwork_ui_dump", "description": "UI hierarchy ter-parse: node berteks/deskripsi/klik + bounds + titik tengah. Read-only.", "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "teamwork_skills_list", "description": "Daftar semua skill user-level (~/.config/opencode/skills, ~/.agents/skills, .opencode/skills workspace).", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "teamwork_skills_list", "description": "Daftar semua skill user-level (~/.config/opencode/skills, ~/.agents/skills, .opencode/skills workspace). compact=true: hanya id+nama (jauh lebih hemat token).", "inputSchema": {"type": "object", "properties": {"compact": {"type": "boolean", "description": "hanya id+nama, hemat token"}}}},
         {"name": "teamwork_skill_get", "description": "Baca isi satu skill by id/nama. Dibatasi root dikenal + realpath, maks 100rb karakter.", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
         {"name": "teamwork_plugins_list", "description": "Daftar plugin config, MCP server terdaftar, dan file plugin di folder plugins.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "teamwork_plugin_get", "description": "Baca isi satu file plugin berdasarkan nama.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}
@@ -1093,6 +1153,11 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 out["device"] = json!({"foreground": {"package": device.package, "activity": device.activity, "idleSec": device.idle_sec, "stableSec": device.stable_sec}, "otherDrivers": drivers});
                 out["verdict"] = json!(verdict);
             }
+            let out = if compact_enabled(args) {
+                mini_from_snapshot(&out)
+            } else {
+                out
+            };
             text(out)
         }
         "teamwork_peek" => {
@@ -1100,7 +1165,12 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 .get("idleFreeSec")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(180);
-            text(snapshot(st, idle))
+            let snap = snapshot(st, idle);
+            text(if compact_enabled(args) {
+                mini_from_snapshot(&snap)
+            } else {
+                snap
+            })
         }
         "teamwork_acquire" => {
             let owner = req_str(args, "owner")?;
@@ -1155,6 +1225,11 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             let deadline = Instant::now() + Duration::from_secs(timeout);
             loop {
                 let snap = snapshot(st, idle_free);
+                let evidence = if compact_enabled(args) {
+                    mini_from_snapshot(&snap)
+                } else {
+                    snap.clone()
+                };
                 let verdict = snap
                     .get("verdict")
                     .and_then(|v| v.as_str())
@@ -1162,11 +1237,11 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                     .to_string();
                 if verdict == "free" || verdict == "free-idle" {
                     return text(
-                        json!({"free": true, "reason": verdict.to_uppercase(), "evidence": snap}),
+                        json!({"free": true, "reason": verdict.to_uppercase(), "evidence": evidence}),
                     );
                 }
                 if Instant::now() >= deadline {
-                    return text(json!({"free": false, "reason": "TIMEOUT", "evidence": snap}));
+                    return text(json!({"free": false, "reason": "TIMEOUT", "evidence": evidence}));
                 }
                 std::thread::sleep(Duration::from_secs(interval.min(15)));
             }
@@ -1234,9 +1309,20 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                     "resource": t.resource, "waitSec": now_ms().saturating_sub(t.enqueued_at) / 1000,
                 }));
             }
-            text(
-                json!({"holders": holders.iter().map(|h| h.to_json()).collect::<Vec<_>>(), "queue": view, "queueSize": tickets.len()}),
-            )
+            if compact_enabled(args) {
+                let hs: Vec<String> = holders.iter().map(|h| h.owner.clone()).collect();
+                let qv: Vec<Value> = view
+                    .iter()
+                    .map(|v| {
+                        json!({"position": v.get("position"), "owner": v.get("owner"), "agent": v.get("agent"), "job": v.get("job"), "resource": v.get("resource")})
+                    })
+                    .collect();
+                text(json!({"holders": hs, "queue": qv, "queueSize": tickets.len()}))
+            } else {
+                text(
+                    json!({"holders": holders.iter().map(|h| h.to_json()).collect::<Vec<_>>(), "queue": view, "queueSize": tickets.len()}),
+                )
+            }
         }
         "teamwork_dequeue" => {
             let ticket = args.get("ticket").and_then(|v| v.as_str());
@@ -1293,7 +1379,11 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                     was_idle = v == "free-idle";
                     device_ok = v == "free" || v == "free-idle";
                     if !(front && holder_free && device_ok) {
-                        snap_evidence = snap;
+                        snap_evidence = if compact_enabled(args) {
+                            mini_from_snapshot(&snap)
+                        } else {
+                            snap
+                        };
                     }
                 }
                 if front && holder_free && device_ok {
@@ -1510,7 +1600,14 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
         }
         "teamwork_skills_list" => {
             let skills = list_skills();
-            let view: Vec<Value> = skills.iter().map(|s| json!({"id": s.id, "name": s.name, "description": s.description, "path": s.path, "root": s.root})).collect();
+            let view: Vec<Value> = if compact_enabled(args) {
+                skills
+                    .iter()
+                    .map(|s| json!({"id": s.id, "name": s.name}))
+                    .collect()
+            } else {
+                skills.iter().map(|s| json!({"id": s.id, "name": s.name, "description": s.description, "path": s.path, "root": s.root})).collect()
+            };
             text(json!({"count": view.len(), "skills": view}))
         }
         "teamwork_skill_get" => {

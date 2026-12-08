@@ -22,13 +22,15 @@ Merge-Into (Invoke-Round @'
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"teamwork_status","arguments":{"includeDevice":false}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"teamwork_skills_list","arguments":{}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"teamwork_plugins_list","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"teamwork_peek","arguments":{"compact":true}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"teamwork_peek","arguments":{}}}
 '@)
 Merge-Into (Invoke-Round '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"teamwork_enqueue","arguments":{"owner":"sesi-smoke","agent":"test","job":"smoke"}}}')
 Merge-Into (Invoke-Round '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"teamwork_dequeue","arguments":{"owner":"sesi-smoke"}}}')
 
 function Assert($cond, $msg) { if (-not $cond) { throw "FAIL: $msg" } else { "ok - $msg" } }
 
-Assert ($byId[1].result.serverInfo.version -eq "2.1.0") "versi 2.1.0"
+Assert ($byId[1].result.serverInfo.version -eq "3.0.0") "versi 3.0.0 (Rust murni)"
 Assert ($byId[2].result.tools.Count -eq 21) "21 tools terdaftar"
 $names = $byId[2].result.tools | ForEach-Object name
 foreach ($t in @("teamwork_enqueue", "teamwork_wait_turn", "teamwork_queue_status", "teamwork_finish", "teamwork_tap")) {
@@ -44,4 +46,9 @@ $en = $byId[6].result.content[0].text | ConvertFrom-Json
 Assert ($en.position -eq 1) "enqueue posisi 1"
 $de = $byId[7].result.content[0].text | ConvertFrom-Json
 Assert ($de.removed -eq 1) "dequeue membersihkan ticket"
+$pkc = $byId[8].result.content[0].text | ConvertFrom-Json
+Assert ($null -ne $pkc.fg -and $null -eq $pkc.device) "peek compact ringkas (fg saja)"
+$lenC = $byId[8].result.content[0].text.Length
+$lenF = $byId[9].result.content[0].text.Length
+Assert ($lenC -lt $lenF) "compact lebih kecil: $lenC vs $lenF karakter"
 "SMOKE RUST LULUS"

@@ -1,6 +1,6 @@
 # teamwork
 
-![version](https://img.shields.io/badge/version-2.1.0-blue)
+![version](https://img.shields.io/badge/version-3.0.0-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![language](https://img.shields.io/badge/engine-Rust-orange)
 ![protocol](https://img.shields.io/badge/MCP-stdio%20JSON--RPC-purple)
@@ -56,7 +56,7 @@ Satu HP Android dipakai bergantian oleh banyak sesi dari banyak AI agent; job ti
 Keputusan desain penting:
 
 - **Satu binary, semua agent.** MCP adalah protokol universal; bedanya antar-agent hanya file config tempat binary didaftarkan (lihat [Instalasi per agent](#instalasi-per-agent)).
-- **State di folder bersama, bukan di proses.** Lock, antrean, dan catatan stabilitas foreground ditulis ke disk (`~/.opencode/teamwork/`) dengan nama & format yang kompatibel dengan `cli.cjs` bawaan OpenCode — CLI, server JS lama, dan server Rust bisa dipakai bergantian dan saling melihat.
+- **State di folder bersama, bukan di proses.** Lock, antrean, dan catatan stabilitas foreground ditulis ke disk (`~/.opencode/teamwork/`) dengan nama & format yang kompatibel dengan `cli.cjs` bawaan OpenCode — CLI bawaan dan server Rust bisa dipakai bergantian dan saling melihat.
 - **Operasi cepat sekuensial, operasi tunggu paralel.** Request normal ditangani berurutan di thread utama (urutan antar-tool terjaga: `enqueue` lalu `queue_status` selalu konsisten). Hanya panggilan yang memang memblokir lama (`wait_free`, `wait_turn`, `acquire` dengan tunggu panjang) yang berjalan di thread sendiri agar panggilan lain tetap responsif.
 - **Polling di dalam server, bukan di LLM.** Sesi memanggil satu tool tunggu; server yang memantau device. Tidak ada token LLM yang terbuang untuk loop pengecekan.
 - **Stabilitas foreground persisten.** Catatan "foreground ini tidak berubah sejak kapan" disimpan di `.fg-state.json` dan diadopsi proses server berikutnya. Sesi baru dari agent mana pun tidak lagi mengulang masa `busy-grace` 60 detik dari nol.
@@ -134,6 +134,19 @@ operator; pakai hanya atas perintah eksplisit manusia.
 | `teamwork_plugins_list` | Plugin config + MCP server + file plugin | read-only |
 | `teamwork_plugin_get` | Isi satu file plugin | read-only |
 
+## Mode compact (hemat token)
+
+Tool verbose (`teamwork_peek`, `teamwork_status`, `teamwork_wait_free`,
+`teamwork_wait_turn`, `teamwork_queue_status`, `teamwork_skills_list`)
+menerima parameter `compact: true` untuk balasan ringkas: verdict +
+foreground + idle + stabilitas + owner saja, tanpa snapshot penuh,
+entri antrean ramping, dan `skills_list` hanya id+nama. Set env
+`TEAMWORK_COMPACT=1` di konfigurasi MCP agent-mu untuk membuat mode ini
+default di semua tool — termasuk bukti (evidence) pada penolakan guard.
+Perbandingan terukur di smoke test: peek 203 vs 335 karakter; pada
+`skills_list` (116 skill) hematnya berlipat-lipat karena deskripsi panjang
+tidak ikut terkirim.
+
 ## Konfigurasi
 
 | Variabel | Default | Fungsi |
@@ -141,6 +154,7 @@ operator; pakai hanya atas perintah eksplisit manusia.
 | `TEAMWORK_HOME` | `~/.opencode/teamwork` | Folder state: lock, antrean, mode, catatan foreground |
 | `ADB` | `adb` (dari PATH) | Path binary adb bila tidak di PATH |
 | `TEAMWORK_FREE_PKGS` | — | Package tambahan (pisah koma) yang dianggap bebas, mis. app catalog demo |
+| `TEAMWORK_COMPACT` | nonaktif | Bila diset, semua balasan verbose otomatis ringkas (hemat token) — lihat [Mode compact](#mode-compact-hemat-token) |
 | `TEAMWORK_LOG` | nonaktif | Bila diset, log diagnostik ditulis ke stderr (stdout tetap murni JSON-RPC) |
 
 Ambang bawaan (hardcode, dipilih konservatif):
@@ -215,6 +229,11 @@ Smoke test mengarahkan state ke folder temp (`TEAMWORK_HOME` sementara) sehingga
 
 ## Changelog
 
+### 3.0.0 — Rust murni + mode compact
+
+- **BREAKING:** implementasi JavaScript dihapus dari repo (`src/server.mjs`, `package.json`, `test/smoke.mjs`). Engine hanya Rust — sesuai tujuan awal: MCP berbasis Rust, bukan JavaScript. Kode JS v1.1.0 tetap tersedia di riwayat git bila benar-benar dibutuhkan.
+- Mode compact hemat token di semua tool verbose (parameter `compact` per panggilan, atau env `TEAMWORK_COMPACT=1` untuk default global, termasuk evidence penolakan guard).
+
 ### 2.1.0 — stabilitas & profesionalisasi
 
 - Stabilitas foreground **persisten antar-proses** (`.fg-state.json`): sesi baru tidak lagi reset ke `busy-grace` 60 dtk.
@@ -239,7 +258,7 @@ Smoke test mengarahkan state ke folder temp (`TEAMWORK_HOME` sementara) sehingga
 
 - Lock file per resource, `peek` empat sinyal, deteksi `free-idle`, HOME saat release.
 
-Versi JS terakhir (1.1.0) tetap ada di `src/server.mjs` sebagai fallback; jalur state-nya identik dengan versi Rust.
+Jalur state (lock/antrean) tidak berubah sejak v1 — data lama tetap terbaca oleh versi mana pun.
 
 ## Lisensi
 
