@@ -248,6 +248,7 @@ Keadaan 1.0.0:
 - Deteksi `free-idle` (sesi selesai tapi tertinggal di layar) dengan stabilitas foreground persisten antar-proses.
 - Transport dua jalur: operasi cepat sekuensial, panggilan tunggu di thread sendiri; panic dibalas `-32603`, JSON rusak `-32700`; semua panggilan adb/driver ber-timeout (peek 8 dtk, driver 3 dtk + cache).
 - Mode compact hemat token (`compact` per panggilan / env `TEAMWORK_COMPACT=1`), termasuk registry skill/plugin dan kontrol device berjaga guard.
+- Penulisan state atomik dengan nama temp unik per proses/thread; file temp UI dump unik per panggilan; kunci antrean kini menunggu sampai terambil (file basi dicuri otomatis) — tidak pernah lanjut tanpa kunci.
 
 Jalur state (lock/antrean) tidak berubah sejak awal — data lama tetap terbaca.
 

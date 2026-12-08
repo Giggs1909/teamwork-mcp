@@ -146,7 +146,12 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    static WRITE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp{}-{}",
+        std::process::id(),
+        WRITE_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     fs::write(&tmp, content).map_err(|e| e.to_string())?;
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -226,6 +231,7 @@ fn queue_lock(st: &State) -> QueueGuard {
     let _ = fs::create_dir_all(&st.home);
     let path = st.queue_lock_path();
     let start = Instant::now();
+    let mut warned = false;
     loop {
         match fs::OpenOptions::new()
             .write(true)
@@ -243,9 +249,11 @@ fn queue_lock(st: &State) -> QueueGuard {
                         }
                     }
                 }
-                if start.elapsed() > Duration::from_secs(10) {
-                    log_msg("queue lock tidak terambil dalam 10 dtk — lanjut tanpa lock file");
-                    return QueueGuard { path: None };
+                if !warned && start.elapsed() > Duration::from_secs(10) {
+                    // jangan pernah lanjut tanpa kunci: file basi (>5 dtk) dicuri di atas,
+                    // jadi loop ini dijamin maju; cukup catat sekali
+                    warned = true;
+                    log_msg("queue lock ditunggu >10 dtk — tetap menunggu sampai terambil");
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1563,7 +1571,12 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             ]))
         }
         "teamwork_ui_dump" => {
-            let remote = format!("/sdcard/teamwork-ui-{}.xml", std::process::id());
+            static UI_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let remote = format!(
+                "/sdcard/teamwork-ui-{}-{}.xml",
+                std::process::id(),
+                UI_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
             run_adb_timeout(
                 &["shell", "uiautomator", "dump", &remote],
                 Duration::from_secs(30),

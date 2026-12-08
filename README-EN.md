@@ -233,6 +233,7 @@ State of 1.0.0:
 - `free-idle` detection (finished session left on screen) with foreground stability persisted across processes.
 - Two-track transport: sequential fast path + threaded waits; panics answered with `-32603`, malformed JSON with `-32700`; every adb/driver call time-bounded (peek 8s, drivers 3s + cache).
 - Token-saving compact mode (`compact` per call / env `TEAMWORK_COMPACT=1`), plus skill/plugin registries and guard-checked device control.
+- Atomic state writes with per-process/thread unique temp names; per-call unique UI-dump temp files; the queue lock now waits until acquired (stale files are stolen automatically) — it never proceeds unlocked.
 
 The state layout (locks/queue) has not changed since the beginning — existing data remains readable.
 
