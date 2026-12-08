@@ -1,4 +1,4 @@
-// teamwork MCP engine v2 (Rust) — satu binary stdio untuk semua AI agent.
+// teamwork MCP engine v1.0.0 (dibekukan sampai stabil) — Rust murni, satu binary stdio untuk semua AI agent.
 // Fitur: antrean giliran device (lock file kompatibel cli.cjs + antrean job FIFO),
 // deteksi sesi selesai yang tertinggal di foreground (free-idle), HOME otomatis
 // saat selesai, kontrol device terjaga, registry skills & plugins.
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SERVER_NAME: &str = "teamwork";
-const SERVER_VERSION: &str = "3.0.0";
+const SERVER_VERSION: &str = "1.0.0";
 const PROTOCOL_DEFAULT: &str = "2024-11-05";
 const LOCK_TTL_MS: u64 = 900_000;
 const TICKET_TTL_MS: u64 = 30 * 60 * 1000;
