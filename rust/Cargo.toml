@@ -1,6 +1,6 @@
 [package]
 name = "teamwork-mcp"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "MCP engine multi-agent: antrean giliran device Android (FIFO), kontrol device terjaga, registry skills & plugins. Satu binary stdio untuk semua AI agent (OpenCode, Claude Code, Codex, Hermes, Antigravity CLI, dll)."
 license = "MIT"

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SERVER_NAME: &str = "teamwork";
-const SERVER_VERSION: &str = "2.0.0";
+const SERVER_VERSION: &str = "2.1.0";
 const PROTOCOL_DEFAULT: &str = "2024-11-05";
 const LOCK_TTL_MS: u64 = 900_000;
 const TICKET_TTL_MS: u64 = 30 * 60 * 1000;
@@ -24,11 +24,29 @@ const MAX_READ_CHARS: usize = 100_000;
 // ---------------------------------------------------------------- state
 struct FgState {
     key: String,
-    since: Instant,
+    since_ms: u64,
 }
 struct State {
     home: PathBuf,
     fg: Mutex<FgState>,
+    drivers: Mutex<(Option<Instant>, Vec<String>)>,
+}
+fn log_msg(msg: &str) {
+    if std::env::var_os("TEAMWORK_LOG").is_some() {
+        eprintln!("[teamwork] {msg}");
+    }
+}
+fn load_fg_state(path: &Path) -> Option<(String, u64)> {
+    let text = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some((
+        v.get("key")?.as_str()?.to_string(),
+        v.get("sinceMs")?.as_u64()?,
+    ))
+}
+fn save_fg_state(st: &State, key: &str, since_ms: u64) {
+    let v = json!({"key": key, "sinceMs": since_ms});
+    let _ = atomic_write(&st.fg_path(), &v.to_string());
 }
 impl State {
     fn locks_dir(&self) -> PathBuf {
@@ -39,6 +57,9 @@ impl State {
     }
     fn queue_lock_path(&self) -> PathBuf {
         self.home.join("queue.lock")
+    }
+    fn fg_path(&self) -> PathBuf {
+        self.home.join(".fg-state.json")
     }
 }
 fn home_dir() -> PathBuf {
@@ -92,7 +113,13 @@ impl Holder {
 }
 fn sanitize(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 fn list_locks(st: &State) -> Vec<Holder> {
@@ -121,8 +148,14 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(path);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // jendela kecil: beberapa platform menolak rename menimpa file
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).map_err(|e2| format!("{e}; retry: {e2}"))
+        }
+    }
 }
 fn write_lock(st: &State, resource: &str, owner: &str) -> Result<Holder, String> {
     let h = Holder {
@@ -171,7 +204,8 @@ fn load_queue(st: &State) -> Vec<Ticket> {
             }
         }
     }
-    tickets.retain(|t| t.enqueued_at == 0 || now_ms() <= t.enqueued_at.saturating_add(TICKET_TTL_MS));
+    tickets
+        .retain(|t| t.enqueued_at == 0 || now_ms() <= t.enqueued_at.saturating_add(TICKET_TTL_MS));
     tickets
 }
 fn save_queue(st: &State, tickets: &[Ticket]) -> Result<(), String> {
@@ -193,7 +227,11 @@ fn queue_lock(st: &State) -> QueueGuard {
     let path = st.queue_lock_path();
     let start = Instant::now();
     loop {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(_) => return QueueGuard { path: Some(path) },
             Err(_) => {
                 // curi lock basi >5 dtk
@@ -205,7 +243,8 @@ fn queue_lock(st: &State) -> QueueGuard {
                         }
                     }
                 }
-                if start.elapsed() > Duration::from_secs(4) {
+                if start.elapsed() > Duration::from_secs(10) {
+                    log_msg("queue lock tidak terambil dalam 10 dtk — lanjut tanpa lock file");
                     return QueueGuard { path: None };
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -226,7 +265,12 @@ fn queue_ahead(st: &State, resource: &str, owner: &str) -> Vec<String> {
 }
 fn my_front_ticket(st: &State, resource: &str, owner: &str) -> bool {
     let tickets = load_queue(st);
-    tickets.iter().filter(|t| t.resource == resource).next().map(|t| t.owner == owner).unwrap_or(false)
+    tickets
+        .iter()
+        .filter(|t| t.resource == resource)
+        .next()
+        .map(|t| t.owner == owner)
+        .unwrap_or(false)
 }
 fn dequeue_matching(st: &State, ticket_id: Option<&str>, owner: Option<&str>) -> usize {
     let _g = queue_lock(st);
@@ -253,13 +297,16 @@ fn adb_bin() -> String {
     std::env::var("ADB").unwrap_or_else(|_| "adb".to_string())
 }
 fn run_adb_timeout(args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    run_cmd_timeout(&adb_bin(), args, timeout)
+}
+fn run_cmd_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let mut child = Command::new(adb_bin())
+    let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("gagal menjalankan adb: {e}"))?;
+        .map_err(|e| format!("gagal menjalankan {program}: {e}"))?;
     // baca pipe di thread terpisah: output besar (dumpsys power) akan deadlock
     // bila pipe tidak dikosongkan selagi proses berjalan
     let mut so = child.stdout.take().expect("stdout piped");
@@ -294,11 +341,11 @@ fn run_adb_timeout(args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> 
     let stdout = t_out.join().unwrap_or_default();
     let stderr = t_err.join().unwrap_or_default();
     if timed_out {
-        return Err(format!("adb timeout: {args:?}"));
+        return Err(format!("{program} timeout: {args:?}"));
     }
     if !status.success() {
         return Err(format!(
-            "adb {args:?} gagal: {}",
+            "{program} {args:?} gagal: {}",
             String::from_utf8_lossy(&stderr).trim()
         ));
     }
@@ -351,10 +398,20 @@ fn extract_component(s: &str) -> Option<(String, String)> {
     }
     Some((s[a..slash].to_string(), s[slash + 1..b].to_string()))
 }
+fn adb_text_fast(args: &'static [&'static str]) -> String {
+    run_adb_timeout(args, Duration::from_secs(8))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
 fn peek_device(st: &State) -> DeviceInfo {
-    let fg_raw = run_adb(&["shell", "dumpsys", "activity", "activities"]).unwrap_or_default();
-    let pow_raw = run_adb(&["shell", "dumpsys", "power"]).unwrap_or_default();
-    let up_raw = run_adb(&["shell", "cat", "/proc/uptime"]).unwrap_or_default();
+    // tiga dumpsys paralel, masing-masing maks 8 dtk — peek tidak boleh menggantung
+    let t_fg =
+        std::thread::spawn(|| adb_text_fast(&["shell", "dumpsys", "activity", "activities"]));
+    let t_pow = std::thread::spawn(|| adb_text_fast(&["shell", "dumpsys", "power"]));
+    let t_up = std::thread::spawn(|| adb_text_fast(&["shell", "cat", "/proc/uptime"]));
+    let fg_raw = t_fg.join().unwrap_or_default();
+    let pow_raw = t_pow.join().unwrap_or_default();
+    let up_raw = t_up.join().unwrap_or_default();
     let (mut pkg, mut act) = ("?".to_string(), "?".to_string());
     if let Some(idx) = fg_raw.find("topResumedActivity") {
         if let Some(c) = extract_component(&fg_raw[idx..]) {
@@ -372,7 +429,11 @@ fn peek_device(st: &State) -> DeviceInfo {
     for line in pow_raw.lines() {
         if line.contains("excludingAttention") || line.contains("mLastUserActivityTime") {
             if let Some(eq) = line.rfind('=') {
-                if let Ok(v) = line[eq + 1..].trim().trim_matches(|c: char| !c.is_ascii_digit() && c != '-').parse::<i64>() {
+                if let Ok(v) = line[eq + 1..]
+                    .trim()
+                    .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+                    .parse::<i64>()
+                {
                     last_ms = Some(v);
                     if line.contains("excludingAttention") {
                         break;
@@ -387,17 +448,49 @@ fn peek_device(st: &State) -> DeviceInfo {
         }
     }
     let stable_sec = {
-        let mut fg = st.fg.lock().unwrap();
+        let mut fg = st.fg.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{pkg}/{act}");
+        let now = now_ms();
         if fg.key != key {
-            fg.key = key;
-            fg.since = Instant::now();
+            // proses server lain mungkin sudah mencatat foreground ini lebih dulu —
+            // adopsi timestamp-nya supaya stabilitas tidak reset di tiap sesi baru
+            let adopted = load_fg_state(&st.fg_path()).and_then(|(k, since)| {
+                if k == key && since <= now {
+                    Some(since)
+                } else {
+                    None
+                }
+            });
+            fg.since_ms = adopted.unwrap_or(now);
+            fg.key = key.clone();
+            save_fg_state(st, &key, fg.since_ms);
         }
-        fg.since.elapsed().as_secs() as i64
+        (now.saturating_sub(fg.since_ms) / 1000) as i64
     };
-    DeviceInfo { package: pkg, activity: act, idle_sec, stable_sec }
+    DeviceInfo {
+        package: pkg,
+        activity: act,
+        idle_sec,
+        stable_sec,
+    }
 }
-fn list_drivers() -> Vec<String> {
+fn list_drivers(st: &State) -> Vec<String> {
+    {
+        let cache = st.drivers.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(at), items) = (&cache.0, &cache.1) {
+            if at.elapsed() < Duration::from_secs(3) {
+                return items.clone();
+            }
+        }
+    }
+    let items = list_drivers_fresh();
+    {
+        let mut cache = st.drivers.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = (Some(Instant::now()), items.clone());
+    }
+    items
+}
+fn list_drivers_fresh() -> Vec<String> {
     #[cfg(windows)]
     {
         let pid = std::process::id();
@@ -405,59 +498,99 @@ fn list_drivers() -> Vec<String> {
             "Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {} -and $_.CommandLine -match ('screen'+'record|record-'+'human|device-'+'turn') }} | ForEach-Object {{ $_.ProcessId.ToString() + ':' + $_.Name }}",
             pid
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output();
-        if let Ok(o) = out {
-            let text = String::from_utf8_lossy(&o.stdout);
-            return text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        match run_cmd_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            Duration::from_secs(3),
+        ) {
+            Ok(out) => String::from_utf8_lossy(&out)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(e) => {
+                log_msg(&format!("list_drivers gagal: {e}"));
+                Vec::new()
+            }
         }
-        Vec::new()
     }
     #[cfg(not(windows))]
     {
-        let out = Command::new("ps").args(["-eo", "pid,args"]).stdout(Stdio::piped()).output();
-        if let Ok(o) = out {
-            let text = String::from_utf8_lossy(&o.stdout);
-            return text
+        match run_cmd_timeout("ps", &["-eo", "pid,args"], Duration::from_secs(3)) {
+            Ok(out) => String::from_utf8_lossy(&out)
                 .lines()
-                .filter(|l| l.contains("screenrecord") || l.contains("record-human") || l.contains("device-turn"))
+                .filter(|l| {
+                    l.contains("screenrecord")
+                        || l.contains("record-human")
+                        || l.contains("device-turn")
+                })
                 .map(|l| l.trim().to_string())
-                .collect();
+                .collect(),
+            Err(_) => Vec::new(),
         }
-        Vec::new()
     }
 }
 
-fn verdict_of(holders_active: &[Holder], device: &DeviceInfo, drivers: &[String], idle_free_sec: i64) -> (String, String) {
+fn verdict_of(
+    holders_active: &[Holder],
+    device: &DeviceInfo,
+    drivers: &[String],
+    idle_free_sec: i64,
+) -> (String, String) {
     if device.package == "?" {
-        return ("no-device".into(), "device tidak terhubung / adb tidak menjawab".into());
+        return (
+            "no-device".into(),
+            "device tidak terhubung / adb tidak menjawab".into(),
+        );
     }
     if !holders_active.is_empty() {
         let h = &holders_active[0];
-        return ("busy-holder".into(), format!("{} dipegang {}", h.resource, h.owner));
+        return (
+            "busy-holder".into(),
+            format!("{} dipegang {}", h.resource, h.owner),
+        );
     }
     if !drivers.is_empty() {
-        return ("busy-active".into(), format!("proses driver lain berjalan: {}", drivers.join(", ")));
+        return (
+            "busy-active".into(),
+            format!("proses driver lain berjalan: {}", drivers.join(", ")),
+        );
     }
     if device.idle_sec >= 0 && device.idle_sec < 30 {
-        return ("busy-active".into(), format!("input terakhir {} dtk lalu — ada yang sedang menyentuh", device.idle_sec));
+        return (
+            "busy-active".into(),
+            format!(
+                "input terakhir {} dtk lalu — ada yang sedang menyentuh",
+                device.idle_sec
+            ),
+        );
     }
     if is_free_pkg(&device.package) {
-        return ("free".into(), "foreground launcher/systemui — device bebas".into());
+        return (
+            "free".into(),
+            "foreground launcher/systemui — device bebas".into(),
+        );
     }
     if device.stable_sec >= 60 && device.idle_sec >= idle_free_sec {
-        return ("free-idle".into(), "foreground stabil tanpa input lama — sesi sebelumnya selesai, aplikasi tertinggal".into());
+        return (
+            "free-idle".into(),
+            "foreground stabil tanpa input lama — sesi sebelumnya selesai, aplikasi tertinggal"
+                .into(),
+        );
     }
-    ("busy-grace".into(), format!("menunggu jendela idle (idle {}/{}s, stabil {}/60s)", device.idle_sec, idle_free_sec, device.stable_sec))
+    (
+        "busy-grace".into(),
+        format!(
+            "menunggu jendela idle (idle {}/{}s, stabil {}/60s)",
+            device.idle_sec, idle_free_sec, device.stable_sec
+        ),
+    )
 }
 fn snapshot(st: &State, idle_free_sec: i64) -> Value {
     let holders = list_locks(st);
     let active: Vec<Holder> = holders.iter().filter(|h| !h.stale()).cloned().collect();
     let device = peek_device(st);
-    let drivers = list_drivers();
+    let drivers = list_drivers(st);
     let (verdict, reason) = verdict_of(&active, &device, &drivers, idle_free_sec);
     let queue = load_queue(st);
     json!({
@@ -486,11 +619,17 @@ fn acquire_lock(st: &State, resource: &str, owner: &str, wait_sec: i64) -> Value
         // ambil alih lock basi
         for h in list_locks(st) {
             if h.resource == resource && h.stale() {
-                let _ = fs::remove_file(st.locks_dir().join(format!("{}.json", sanitize(&h.resource))));
+                let _ = fs::remove_file(
+                    st.locks_dir()
+                        .join(format!("{}.json", sanitize(&h.resource))),
+                );
             }
         }
         let active = active_holders(st);
-        if let Some(mine) = active.iter().find(|h| h.resource == resource && h.owner == owner) {
+        if let Some(mine) = active
+            .iter()
+            .find(|h| h.resource == resource && h.owner == owner)
+        {
             consume_my_ticket(st, resource, owner);
             return json!({"acquired": true, "alreadyHeld": true, "resource": resource, "owner": owner, "since": mine.since});
         }
@@ -502,7 +641,9 @@ fn acquire_lock(st: &State, resource: &str, owner: &str, wait_sec: i64) -> Value
                     consume_my_ticket(st, resource, owner);
                     return json!({"acquired": true, "resource": resource, "owner": owner, "since": h.since});
                 }
-                Err(e) => return json!({"acquired": false, "resource": resource, "owner": owner, "error": e}),
+                Err(e) => {
+                    return json!({"acquired": false, "resource": resource, "owner": owner, "error": e})
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -518,7 +659,10 @@ fn acquire_lock(st: &State, resource: &str, owner: &str, wait_sec: i64) -> Value
 fn consume_my_ticket(st: &State, resource: &str, owner: &str) {
     let _g = queue_lock(st);
     let mut tickets = load_queue(st);
-    if let Some(pos) = tickets.iter().position(|t| t.resource == resource && t.owner == owner) {
+    if let Some(pos) = tickets
+        .iter()
+        .position(|t| t.resource == resource && t.owner == owner)
+    {
         tickets.remove(pos);
         let _ = save_queue(st, &tickets);
     }
@@ -548,7 +692,9 @@ enum Guard {
 fn guard_control(st: &State, owner: Option<&str>, force: bool) -> Guard {
     let snap = snapshot(st, 180);
     let holders = list_locks(st);
-    let device_holder = holders.iter().find(|h| h.resource == "device" && !h.stale());
+    let device_holder = holders
+        .iter()
+        .find(|h| h.resource == "device" && !h.stale());
     if let (Some(h), Some(me)) = (device_holder, owner) {
         if h.owner == me {
             return Guard::Ok("owner-holder".into());
@@ -558,14 +704,22 @@ fn guard_control(st: &State, owner: Option<&str>, force: bool) -> Guard {
         return Guard::Ok("forced".into());
     }
     if let Some(h) = device_holder {
-        return Guard::Refused(json!({"refused": true, "reason": format!("device dipegang {}", h.owner), "verdict": snap.get("verdict"), "evidence": snap}));
+        return Guard::Refused(
+            json!({"refused": true, "reason": format!("device dipegang {}", h.owner), "verdict": snap.get("verdict"), "evidence": snap}),
+        );
     }
     let verdict = snap.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
     if verdict == "no-device" {
-        return Guard::Refused(json!({"refused": true, "reason": "tidak ada device terhubung", "verdict": verdict, "evidence": snap}));
+        return Guard::Refused(
+            json!({"refused": true, "reason": "tidak ada device terhubung", "verdict": verdict, "evidence": snap}),
+        );
     }
     if verdict.starts_with("busy") {
-        let reason = snap.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let reason = snap
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         return Guard::Refused(json!({
             "refused": true,
             "reason": format!("device belum bebas ({verdict}: {reason}). Ambil giliran via teamwork_acquire/teamwork_wait_turn, atau force=true hanya atas perintah eksplisit operator."),
@@ -587,7 +741,10 @@ fn arg_i64(args: &Value, key: &str) -> i64 {
     if let Some(v) = args.get(key).and_then(|v| v.as_i64()) {
         return v;
     }
-    args.get(key).and_then(|v| v.as_f64()).map(|f| f.round() as i64).unwrap_or(0)
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .map(|f| f.round() as i64)
+        .unwrap_or(0)
 }
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
@@ -598,7 +755,10 @@ fn skill_roots() -> Vec<PathBuf> {
     let mut roots = vec![
         home_dir().join(".config").join("opencode").join("skills"),
         home_dir().join(".agents").join("skills"),
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(".opencode").join("skills"),
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".opencode")
+            .join("skills"),
     ];
     let mut seen = HashSet::new();
     roots.retain(|p| seen.insert(p.to_string_lossy().into_owned()));
@@ -607,7 +767,9 @@ fn skill_roots() -> Vec<PathBuf> {
 fn parse_skill_file(file: &Path) -> (String, String) {
     let mut name = String::new();
     let mut desc = String::new();
-    let Ok(f) = fs::File::open(file) else { return (name, desc) };
+    let Ok(f) = fs::File::open(file) else {
+        return (name, desc);
+    };
     let reader = BufReader::new(f);
     let mut in_fm = false;
     let mut seen_fm = false;
@@ -644,7 +806,9 @@ struct SkillEntry {
 fn list_skills() -> Vec<SkillEntry> {
     let mut out = Vec::new();
     for root in skill_roots() {
-        let Ok(entries) = fs::read_dir(&root) else { continue };
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {
@@ -652,12 +816,28 @@ fn list_skills() -> Vec<SkillEntry> {
                 if file.exists() {
                     let (name, description) = parse_skill_file(&file);
                     let id = e.file_name().to_string_lossy().into_owned();
-                    out.push(SkillEntry { name: if name.is_empty() { id.clone() } else { name }, id, description, path: file, root: root.clone() });
+                    out.push(SkillEntry {
+                        name: if name.is_empty() { id.clone() } else { name },
+                        id,
+                        description,
+                        path: file,
+                        root: root.clone(),
+                    });
                 }
             } else if p.extension().map(|x| x == "md").unwrap_or(false) {
                 let (name, description) = parse_skill_file(&p);
-                let id = e.file_name().to_string_lossy().trim_end_matches(".md").to_string();
-                out.push(SkillEntry { name: if name.is_empty() { id.clone() } else { name }, id, description, path: p, root: root.clone() });
+                let id = e
+                    .file_name()
+                    .to_string_lossy()
+                    .trim_end_matches(".md")
+                    .to_string();
+                out.push(SkillEntry {
+                    name: if name.is_empty() { id.clone() } else { name },
+                    id,
+                    description,
+                    path: p,
+                    root: root.clone(),
+                });
             }
         }
     }
@@ -674,19 +854,38 @@ fn plugin_dirs() -> Vec<PathBuf> {
     vec![
         home_dir().join(".config").join("opencode").join("plugins"),
         home_dir().join(".opencode").join("plugins"),
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(".opencode").join("plugins"),
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".opencode")
+            .join("plugins"),
     ]
 }
 fn load_opencode_config() -> Value {
-    let p = home_dir().join(".config").join("opencode").join("opencode.json");
-    fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)
+    let p = home_dir()
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json");
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null)
 }
 fn list_plugins() -> Value {
     let cfg = load_opencode_config();
     let config_plugins: Vec<String> = cfg
         .get("plugins")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().map(|p| if let Some(s) = p.as_str() { s.to_string() } else { p.to_string() }).collect())
+        .map(|a| {
+            a.iter()
+                .map(|p| {
+                    if let Some(s) = p.as_str() {
+                        s.to_string()
+                    } else {
+                        p.to_string()
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let mut mcp_servers: Vec<String> = Vec::new();
     if let Some(mcp) = cfg.get("mcp").and_then(|v| v.as_object()) {
@@ -706,7 +905,10 @@ fn list_plugins() -> Value {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() {
-                    let ext = p.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    let ext = p
+                        .extension()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     if ["js", "ts", "mjs", "json"].contains(&ext.as_str()) {
                         files.push(json!({"name": e.file_name().to_string_lossy(), "path": p}));
                     }
@@ -722,12 +924,24 @@ fn b64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(TABLE[(n >> 18) as usize & 63] as char);
         out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -747,7 +961,10 @@ fn decode_xml(s: &str) -> String {
                 "amp" => Some("&".into()),
                 _ => {
                     if let Some(num) = ent.strip_prefix('#') {
-                        num.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+                        num.parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
                     } else {
                         None
                     }
@@ -796,12 +1013,28 @@ fn parse_bounds(tag: &str) -> Option<Value> {
         }
     }
     if nums.len() == 4 {
-        Some(json!({"x1": nums[0], "y1": nums[1], "x2": nums[2], "y2": nums[3], "cx": (nums[0] + nums[2]) / 2, "cy": (nums[1] + nums[3]) / 2}))
+        Some(
+            json!({"x1": nums[0], "y1": nums[1], "x2": nums[2], "y2": nums[3], "cx": (nums[0] + nums[2]) / 2, "cy": (nums[1] + nums[3]) / 2}),
+        )
     } else {
         None
     }
 }
-const KEYEVENTS: &[&str] = &["BACK", "HOME", "ENTER", "APP_SWITCH", "MENU", "VOLUME_UP", "VOLUME_DOWN", "MUTE", "DEL", "FORWARD_DEL", "TAB", "ESCAPE", "SPACE"];
+const KEYEVENTS: &[&str] = &[
+    "BACK",
+    "HOME",
+    "ENTER",
+    "APP_SWITCH",
+    "MENU",
+    "VOLUME_UP",
+    "VOLUME_DOWN",
+    "MUTE",
+    "DEL",
+    "FORWARD_DEL",
+    "TAB",
+    "ESCAPE",
+    "SPACE",
+];
 
 // ---------------------------------------------------------------- tools/list
 fn tools_list() -> Value {
@@ -848,9 +1081,13 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
         "teamwork_status" => {
             let holders = list_locks(st);
             let mut out = json!({"mode": read_mode(st), "holders": holders.iter().map(|h| h.to_json()).collect::<Vec<_>>(), "waiting": holders.len(), "queueSize": load_queue(st).len()});
-            if args.get("includeDevice").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if args
+                .get("includeDevice")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+            {
                 let device = peek_device(st);
-                let drivers = list_drivers();
+                let drivers = list_drivers(st);
                 let active: Vec<Holder> = holders.iter().filter(|h| !h.stale()).cloned().collect();
                 let (verdict, _) = verdict_of(&active, &device, &drivers, 180);
                 out["device"] = json!({"foreground": {"package": device.package, "activity": device.activity, "idleSec": device.idle_sec, "stableSec": device.stable_sec}, "otherDrivers": drivers});
@@ -859,40 +1096,74 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             text(out)
         }
         "teamwork_peek" => {
-            let idle = args.get("idleFreeSec").and_then(|v| v.as_i64()).unwrap_or(180);
+            let idle = args
+                .get("idleFreeSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(180);
             text(snapshot(st, idle))
         }
         "teamwork_acquire" => {
             let owner = req_str(args, "owner")?;
-            let resource = args.get("resource").and_then(|v| v.as_str()).unwrap_or("device").to_string();
+            let resource = args
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("device")
+                .to_string();
             let wait = args.get("waitSec").and_then(|v| v.as_i64()).unwrap_or(900);
             text(acquire_lock(st, &resource, &owner, wait))
         }
         "teamwork_release" => {
             let owner = req_str(args, "owner")?;
-            let resource = args.get("resource").and_then(|v| v.as_str()).unwrap_or("device").to_string();
+            let resource = args
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("device")
+                .to_string();
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let home = args.get("home").and_then(|v| v.as_bool()).unwrap_or(true);
             text(do_release(st, &resource, &owner, force, home))
         }
         "teamwork_finish" => {
             let owner = req_str(args, "owner")?;
-            let resource = args.get("resource").and_then(|v| v.as_str()).unwrap_or("device").to_string();
+            let resource = args
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("device")
+                .to_string();
             let home = args.get("home").and_then(|v| v.as_bool()).unwrap_or(true);
             let released = do_release(st, &resource, &owner, false, home);
             let dequeued = dequeue_matching(st, None, Some(&owner));
-            text(json!({"finished": true, "owner": owner, "release": released, "ticketsRemoved": dequeued}))
+            text(
+                json!({"finished": true, "owner": owner, "release": released, "ticketsRemoved": dequeued}),
+            )
         }
         "teamwork_wait_free" => {
-            let timeout = args.get("timeoutSec").and_then(|v| v.as_i64()).unwrap_or(600).max(0) as u64;
-            let interval = args.get("intervalSec").and_then(|v| v.as_i64()).unwrap_or(15).max(1) as u64;
-            let idle_free = args.get("idleFreeSec").and_then(|v| v.as_i64()).unwrap_or(180);
+            let timeout = args
+                .get("timeoutSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(600)
+                .max(0) as u64;
+            let interval = args
+                .get("intervalSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(15)
+                .max(1) as u64;
+            let idle_free = args
+                .get("idleFreeSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(180);
             let deadline = Instant::now() + Duration::from_secs(timeout);
             loop {
                 let snap = snapshot(st, idle_free);
-                let verdict = snap.get("verdict").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let verdict = snap
+                    .get("verdict")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if verdict == "free" || verdict == "free-idle" {
-                    return text(json!({"free": true, "reason": verdict.to_uppercase(), "evidence": snap}));
+                    return text(
+                        json!({"free": true, "reason": verdict.to_uppercase(), "evidence": snap}),
+                    );
                 }
                 if Instant::now() >= deadline {
                     return text(json!({"free": false, "reason": "TIMEOUT", "evidence": snap}));
@@ -902,27 +1173,58 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
         }
         "teamwork_enqueue" => {
             let owner = req_str(args, "owner")?;
-            let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let job = args.get("job").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let resource = args.get("resource").and_then(|v| v.as_str()).unwrap_or("device").to_string();
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let job = args
+                .get("job")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let resource = args
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("device")
+                .to_string();
             let id = format!("t{}-{}-{}", std::process::id(), now_ms(), rand_suffix());
-            let ticket = Ticket { id: id.clone(), owner: owner.clone(), agent, job, resource: resource.clone(), enqueued_at: now_ms() };
+            let ticket = Ticket {
+                id: id.clone(),
+                owner: owner.clone(),
+                agent,
+                job,
+                resource: resource.clone(),
+                enqueued_at: now_ms(),
+            };
             let (position, ahead) = {
                 let _g = queue_lock(st);
                 let mut tickets = load_queue(st);
                 tickets.push(ticket);
                 let _ = save_queue(st, &tickets)?;
-                let same: Vec<&Ticket> = tickets.iter().filter(|t| t.resource == resource).collect();
-                let pos = same.iter().position(|t| t.id == id).map(|i| i + 1).unwrap_or(0);
-                let ah: Vec<String> = same.iter().take(pos.saturating_sub(1)).map(|t| t.owner.clone()).collect();
+                let same: Vec<&Ticket> =
+                    tickets.iter().filter(|t| t.resource == resource).collect();
+                let pos = same
+                    .iter()
+                    .position(|t| t.id == id)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let ah: Vec<String> = same
+                    .iter()
+                    .take(pos.saturating_sub(1))
+                    .map(|t| t.owner.clone())
+                    .collect();
                 (pos, ah)
             };
-            text(json!({"ticket": id, "owner": owner, "resource": resource, "position": position, "ahead": ahead, "queueSize": load_queue(st).len()}))
+            text(
+                json!({"ticket": id, "owner": owner, "resource": resource, "position": position, "ahead": ahead, "queueSize": load_queue(st).len()}),
+            )
         }
         "teamwork_queue_status" => {
             let tickets = load_queue(st);
             let holders = list_locks(st);
-            let mut per_resource: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut per_resource: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             let mut view = Vec::new();
             for t in &tickets {
                 let c = per_resource.entry(t.resource.clone()).or_insert(0);
@@ -932,7 +1234,9 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                     "resource": t.resource, "waitSec": now_ms().saturating_sub(t.enqueued_at) / 1000,
                 }));
             }
-            text(json!({"holders": holders.iter().map(|h| h.to_json()).collect::<Vec<_>>(), "queue": view, "queueSize": tickets.len()}))
+            text(
+                json!({"holders": holders.iter().map(|h| h.to_json()).collect::<Vec<_>>(), "queue": view, "queueSize": tickets.len()}),
+            )
         }
         "teamwork_dequeue" => {
             let ticket = args.get("ticket").and_then(|v| v.as_str());
@@ -945,13 +1249,23 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
         }
         "teamwork_wait_turn" => {
             let ticket_id = req_str(args, "ticket")?;
-            let timeout = args.get("timeoutSec").and_then(|v| v.as_i64()).unwrap_or(600).max(0) as u64;
-            let interval = args.get("intervalSec").and_then(|v| v.as_i64()).unwrap_or(5).max(1) as u64;
+            let timeout = args
+                .get("timeoutSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(600)
+                .max(0) as u64;
+            let interval = args
+                .get("intervalSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5)
+                .max(1) as u64;
             let deadline = Instant::now() + Duration::from_secs(timeout);
             loop {
                 let tickets = load_queue(st);
                 let Some(ticket) = tickets.iter().find(|t| t.id == ticket_id).cloned() else {
-                    return text(json!({"status": "gone", "ticket": ticket_id, "reason": "ticket tidak ada lagi (kedaluwarsa/ditarik)"}));
+                    return text(
+                        json!({"status": "gone", "ticket": ticket_id, "reason": "ticket tidak ada lagi (kedaluwarsa/ditarik)"}),
+                    );
                 };
                 let resource = ticket.resource.clone();
                 let owner = ticket.owner.clone();
@@ -959,7 +1273,9 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 if let Some(h) = holders.iter().find(|h| h.resource == resource) {
                     if h.owner == owner {
                         dequeue_matching(st, Some(&ticket_id), None);
-                        return text(json!({"status": "acquired", "alreadyHeld": true, "ticket": ticket_id, "owner": owner, "resource": resource}));
+                        return text(
+                            json!({"status": "acquired", "alreadyHeld": true, "ticket": ticket_id, "owner": owner, "resource": resource}),
+                        );
                     }
                 }
                 let front = my_front_ticket(st, &resource, &owner);
@@ -969,7 +1285,11 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 let mut was_idle = false;
                 if resource == "device" {
                     let snap = snapshot(st, 180);
-                    let v = snap.get("verdict").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let v = snap
+                        .get("verdict")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     was_idle = v == "free-idle";
                     device_ok = v == "free" || v == "free-idle";
                     if !(front && holder_free && device_ok) {
@@ -984,14 +1304,20 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                             if resource == "device" && was_idle {
                                 home_sent = adb_home();
                             }
-                            return text(json!({"status": "acquired", "ticket": ticket_id, "owner": owner, "resource": resource, "since": h.since, "homeSent": home_sent}));
+                            return text(
+                                json!({"status": "acquired", "ticket": ticket_id, "owner": owner, "resource": resource, "since": h.since, "homeSent": home_sent}),
+                            );
                         }
                         Err(e) => return Err(e),
                     }
                 }
                 if Instant::now() >= deadline {
                     let tickets2 = load_queue(st);
-                    let pos = tickets2.iter().filter(|t| t.resource == resource).position(|t| t.id == ticket_id).map(|i| i + 1);
+                    let pos = tickets2
+                        .iter()
+                        .filter(|t| t.resource == resource)
+                        .position(|t| t.id == ticket_id)
+                        .map(|i| i + 1);
                     let mut out = json!({"status": "timeout", "ticket": ticket_id, "owner": owner, "resource": resource, "position": pos});
                     if snap_evidence != Value::Null {
                         out["evidence"] = snap_evidence;
@@ -1005,27 +1331,53 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             if let Err(v) = control_gate(st, args) {
                 return text(v);
             }
-            let out = run_adb(&["shell", "input", "tap", &arg_i64(args, "x").to_string(), &arg_i64(args, "y").to_string()])?;
+            let out = run_adb(&[
+                "shell",
+                "input",
+                "tap",
+                &arg_i64(args, "x").to_string(),
+                &arg_i64(args, "y").to_string(),
+            ])?;
             text(json!({"done": true, "tool": name, "output": truncate(out.trim(), 500)}))
         }
         "teamwork_swipe" => {
             if let Err(v) = control_gate(st, args) {
                 return text(v);
             }
-            let dur = args.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(600);
-            let out = run_adb(&["shell", "input", "swipe",
-                &arg_i64(args, "x1").to_string(), &arg_i64(args, "y1").to_string(),
-                &arg_i64(args, "x2").to_string(), &arg_i64(args, "y2").to_string(), &dur.to_string()])?;
+            let dur = args
+                .get("durationMs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(600);
+            let out = run_adb(&[
+                "shell",
+                "input",
+                "swipe",
+                &arg_i64(args, "x1").to_string(),
+                &arg_i64(args, "y1").to_string(),
+                &arg_i64(args, "x2").to_string(),
+                &arg_i64(args, "y2").to_string(),
+                &dur.to_string(),
+            ])?;
             text(json!({"done": true, "tool": name, "output": truncate(out.trim(), 500)}))
         }
         "teamwork_drag" => {
             if let Err(v) = control_gate(st, args) {
                 return text(v);
             }
-            let dur = args.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(1200);
-            let out = run_adb(&["shell", "input", "draganddrop",
-                &arg_i64(args, "x1").to_string(), &arg_i64(args, "y1").to_string(),
-                &arg_i64(args, "x2").to_string(), &arg_i64(args, "y2").to_string(), &dur.to_string()])?;
+            let dur = args
+                .get("durationMs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1200);
+            let out = run_adb(&[
+                "shell",
+                "input",
+                "draganddrop",
+                &arg_i64(args, "x1").to_string(),
+                &arg_i64(args, "y1").to_string(),
+                &arg_i64(args, "x2").to_string(),
+                &arg_i64(args, "y2").to_string(),
+                &dur.to_string(),
+            ])?;
             text(json!({"done": true, "tool": name, "output": truncate(out.trim(), 500)}))
         }
         "teamwork_keyevent" => {
@@ -1037,7 +1389,9 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 return text(v);
             }
             let out = run_adb(&["shell", "input", "keyevent", &key])?;
-            text(json!({"done": true, "tool": name, "key": key, "output": truncate(out.trim(), 500)}))
+            text(
+                json!({"done": true, "tool": name, "key": key, "output": truncate(out.trim(), 500)}),
+            )
         }
         "teamwork_launch" => {
             if let Err(v) = control_gate(st, args) {
@@ -1046,11 +1400,30 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             let pkg = req_str(args, "package")?;
             let mut comp = String::new();
             if let Some(act) = args.get("activity").and_then(|v| v.as_str()) {
-                comp = if act.contains('/') { act.to_string() } else { format!("{pkg}/{act}") };
-            } else if let Ok(resolved) = run_adb(&["shell", "cmd", "package", "resolve-activity", "--brief", &pkg]) {
+                comp = if act.contains('/') {
+                    act.to_string()
+                } else {
+                    format!("{pkg}/{act}")
+                };
+            } else if let Ok(resolved) = run_adb(&[
+                "shell",
+                "cmd",
+                "package",
+                "resolve-activity",
+                "--brief",
+                &pkg,
+            ]) {
                 let mut last: Option<String> = None;
                 for tok in resolved.split_whitespace() {
-                    let clean: String = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '$' || c == '/')).to_string();
+                    let clean: String = tok
+                        .trim_matches(|c: char| {
+                            !(c.is_ascii_alphanumeric()
+                                || c == '.'
+                                || c == '_'
+                                || c == '$'
+                                || c == '/')
+                        })
+                        .to_string();
                     if clean.contains('/') {
                         if let Some((p, a)) = extract_component(&clean) {
                             if p == pkg {
@@ -1064,24 +1437,47 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 }
             }
             if !comp.is_empty() {
-                let out = run_adb_timeout(&["shell", "am", "start", "-n", &comp], Duration::from_secs(30))?;
-                return text(json!({"done": true, "tool": name, "component": comp, "output": truncate(String::from_utf8_lossy(&out).trim(), 500)}));
+                let out = run_adb_timeout(
+                    &["shell", "am", "start", "-n", &comp],
+                    Duration::from_secs(30),
+                )?;
+                return text(
+                    json!({"done": true, "tool": name, "component": comp, "output": truncate(String::from_utf8_lossy(&out).trim(), 500)}),
+                );
             }
-            let out = run_adb_timeout(&["shell", "monkey", "-p", &pkg, "-c", "android.intent.category.LAUNCHER", "1"], Duration::from_secs(30))
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            text(json!({"done": true, "tool": name, "via": "monkey-fallback", "output": truncate(out.trim(), 500)}))
+            let out = run_adb_timeout(
+                &[
+                    "shell",
+                    "monkey",
+                    "-p",
+                    &pkg,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                Duration::from_secs(30),
+            )
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+            text(
+                json!({"done": true, "tool": name, "via": "monkey-fallback", "output": truncate(out.trim(), 500)}),
+            )
         }
         "teamwork_screenshot" => {
             let buf = run_adb_timeout(&["exec-out", "screencap", "-p"], Duration::from_secs(30))?;
             if buf.is_empty() {
                 return Err("screenshot kosong (device tidak terhubung?)".into());
             }
-            Ok(CallResult::Content(vec![json!({"type": "image", "data": b64_encode(&buf), "mimeType": "image/png"})]))
+            Ok(CallResult::Content(vec![
+                json!({"type": "image", "data": b64_encode(&buf), "mimeType": "image/png"}),
+            ]))
         }
         "teamwork_ui_dump" => {
             let remote = format!("/sdcard/teamwork-ui-{}.xml", std::process::id());
-            run_adb_timeout(&["shell", "uiautomator", "dump", &remote], Duration::from_secs(30))?;
+            run_adb_timeout(
+                &["shell", "uiautomator", "dump", &remote],
+                Duration::from_secs(30),
+            )?;
             let xml = run_adb_timeout(&["shell", "cat", &remote], Duration::from_secs(30))
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
@@ -1090,7 +1486,9 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
             let mut search_from = 0usize;
             while let Some(rel) = xml[search_from..].find("<node") {
                 let start = search_from + rel;
-                let Some(end_rel) = xml[start..].find('>') else { break };
+                let Some(end_rel) = xml[start..].find('>') else {
+                    break;
+                };
                 let tag = &xml[start..start + end_rel + 1];
                 search_from = start + end_rel + 1;
                 let text_v = xml_attr(tag, "text");
@@ -1127,16 +1525,25 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 return Err("path skill di luar root yang diizinkan".into());
             }
             let content = read_capped_chars(&real)?;
-            text(json!({"id": found.id, "name": found.name, "description": found.description, "path": real, "content": content}))
+            text(
+                json!({"id": found.id, "name": found.name, "description": found.description, "path": real, "content": content}),
+            )
         }
         "teamwork_plugins_list" => text(list_plugins()),
         "teamwork_plugin_get" => {
             let name = req_str(args, "name")?;
             let listed = list_plugins();
-            let files = listed.get("pluginFiles").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let files = listed
+                .get("pluginFiles")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             let mut matched: Option<PathBuf> = None;
             for f in &files {
-                if let (Some(n), Some(p)) = (f.get("name").and_then(|v| v.as_str()), f.get("path").and_then(|v| v.as_str())) {
+                if let (Some(n), Some(p)) = (
+                    f.get("name").and_then(|v| v.as_str()),
+                    f.get("path").and_then(|v| v.as_str()),
+                ) {
                     let stem = n.rsplit_once('.').map(|(s, _)| s).unwrap_or(n);
                     if n == name || stem == name {
                         matched = Some(PathBuf::from(p));
@@ -1148,12 +1555,24 @@ fn call_tool(st: &State, name: &str, args: &Value) -> Result<CallResult, String>
                 Some(p) => {
                     let real = fs::canonicalize(&p).map_err(|e| e.to_string())?;
                     let content = read_capped_chars(&real)?;
-                    text(json!({"found": true, "name": p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), "path": real, "content": content}))
+                    text(
+                        json!({"found": true, "name": p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), "path": real, "content": content}),
+                    )
                 }
                 None => {
-                    let cfg_plugins = listed.get("configPlugins").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                    let hits: Vec<Value> = cfg_plugins.iter().filter(|p| p.as_str().map(|s| s.contains(&name)).unwrap_or(false)).cloned().collect();
-                    text(json!({"found": false, "name": name, "configEntries": hits, "note": "tidak ada file plugin; hanya terdaftar di config"}))
+                    let cfg_plugins = listed
+                        .get("configPlugins")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let hits: Vec<Value> = cfg_plugins
+                        .iter()
+                        .filter(|p| p.as_str().map(|s| s.contains(&name)).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    text(
+                        json!({"found": false, "name": name, "configEntries": hits, "note": "tidak ada file plugin; hanya terdaftar di config"}),
+                    )
                 }
             }
         }
@@ -1173,9 +1592,22 @@ fn send(out: &Arc<Mutex<std::io::Stdout>>, obj: &Value) {
     }
 }
 fn handle_line(st: &Arc<State>, out: &Arc<Mutex<std::io::Stdout>>, line: &str) {
-    let Ok(msg) = serde_json::from_str::<Value>(line) else { return };
+    let msg: Value = match serde_json::from_str(line) {
+        Ok(m) => m,
+        Err(_) => {
+            send(
+                out,
+                &json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": "parse error"}}),
+            );
+            return;
+        }
+    };
     let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let method = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let is_notification = id.is_none() || id == Some(Value::Null);
     let reply = |obj: Value| send(out, &obj);
     match method.as_str() {
@@ -1188,7 +1620,9 @@ fn handle_line(st: &Arc<State>, out: &Arc<Mutex<std::io::Stdout>>, line: &str) {
                 .and_then(|v| v.as_str())
                 .unwrap_or(PROTOCOL_DEFAULT)
                 .to_string();
-            reply(json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": proto, "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}}));
+            reply(
+                json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": proto, "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}, "instructions": "Alur aman di device bersama: teamwork_enqueue (owner+agent+job) -> teamwork_wait_turn(ticket) -> bekerja via tool kontrol terjaga -> teamwork_finish (lepas lock + HOME). Intip dulu dengan teamwork_peek/teamwork_status. Jangan gunakan adb mentah saat sesi lain memegang device."}}),
+            );
         }
         "ping" => {
             if !is_notification {
@@ -1199,32 +1633,104 @@ fn handle_line(st: &Arc<State>, out: &Arc<Mutex<std::io::Stdout>>, line: &str) {
             reply(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools_list()}}));
         }
         "tools/call" => {
-            let name = msg.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+            let name = msg
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = msg
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match call_tool(st, &name, &args) {
                 Ok(CallResult::Text(v)) => {
-                    reply(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())}]}}));
+                    reply(
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())}]}}),
+                    );
                 }
                 Ok(CallResult::Content(content)) => {
                     reply(json!({"jsonrpc": "2.0", "id": id, "result": {"content": content}}));
                 }
                 Err(e) => {
-                    reply(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": e}], "isError": true}}));
+                    reply(
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": e}], "isError": true}}),
+                    );
                 }
             }
         }
         _ => {
             if !is_notification {
-                reply(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method tidak didukung: {method}")}}));
+                reply(
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method tidak didukung: {method}")}}),
+                );
             }
         }
     }
 }
+struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn send_internal_error(out: &Arc<Mutex<std::io::Stdout>>, line: &str) {
+    let id = serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    send(
+        out,
+        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "internal error"}}),
+    );
+}
+fn run_guarded(st: &Arc<State>, out: &Arc<Mutex<std::io::Stdout>>, line: &str) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_line(st, out, line))) {
+        Ok(()) => {}
+        Err(_) => {
+            log_msg("panic tertangkap saat menangani request — dibalas internal error");
+            send_internal_error(out, line);
+        }
+    }
+}
+fn should_thread(line: &str) -> bool {
+    // operasi cepat/stateful ditangani sekuensial di thread reader (urutan terjamin);
+    // hanya panggilan yang memang menunggu yang berjalan di thread sendiri
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if v.get("method").and_then(|x| x.as_str()) != Some("tools/call") {
+        return false;
+    }
+    match v
+        .pointer("/params/name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+    {
+        "teamwork_wait_free" | "teamwork_wait_turn" => true,
+        "teamwork_acquire" => {
+            v.pointer("/params/arguments/waitSec")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(900)
+                > 3
+        }
+        _ => false,
+    }
+}
 fn main() {
+    let home = teamwork_home();
+    let (fg_key, fg_since) = load_fg_state(&home.join(".fg-state.json")).unwrap_or_default();
     let st = Arc::new(State {
-        home: teamwork_home(),
-        fg: Mutex::new(FgState { key: String::new(), since: Instant::now() }),
+        home,
+        fg: Mutex::new(FgState {
+            key: fg_key,
+            since_ms: fg_since,
+        }),
+        drivers: Mutex::new((None, Vec::new())),
     });
+    log_msg(&format!(
+        "teamwork v{SERVER_VERSION} mulai, home={}",
+        st.home.display()
+    ));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let stdin = std::io::stdin();
     let reader = BufReader::new(stdin.lock());
@@ -1235,18 +1741,25 @@ fn main() {
         if line.is_empty() {
             continue;
         }
-        let st2 = Arc::clone(&st);
-        let out2 = Arc::clone(&out);
-        let pending2 = Arc::clone(&pending);
-        pending2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::spawn(move || {
-            handle_line(&st2, &out2, &line);
-            pending2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
+        if should_thread(&line) {
+            let st2 = Arc::clone(&st);
+            let out2 = Arc::clone(&out);
+            pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let guard = PendingGuard(Arc::clone(&pending));
+            std::thread::spawn(move || {
+                let _g = guard;
+                run_guarded(&st2, &out2, &line);
+            });
+        } else {
+            run_guarded(&st, &out, &line);
+        }
     }
     // stdin tutup: tunggu request yang sedang jalan selesai menjawab (maks 120 dtk)
     let deadline = Instant::now() + Duration::from_secs(120);
     while pending.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if pending.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        log_msg("batas tunggu pending tercapai — keluar dengan request belum selesai");
     }
 }
