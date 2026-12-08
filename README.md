@@ -1,21 +1,35 @@
-# teamwork — MCP Engine untuk OpenCode (giliran + kontrol device + skills + plugins)
+# teamwork — MCP Engine multi-agent (giliran device + antrean job + kontrol + skills + plugins)
 
-Satu HP Android dipakai bergantian oleh banyak sesi OpenCode. Masalahnya:
-sesi yang selesai bekerja sering **tidak kembali ke home screen** —
-aplikasinya (TikTok, Instagram, dll.) tertinggal di foreground. Sesi
-berikutnya yang hanya melihat foreground akan mengira device masih sibuk
-dan menunggu lama, padahal sesi sebelumnya sudah selesai.
+Satu HP Android dipakai bergantian oleh **banyak sesi dari banyak AI agent**
+(OpenCode, Claude Code, Codex, Hermes, Antigravity CLI, omp, phi, dll.).
+Job per sesi bisa banyak; tujuannya satu: device yang sama.
 
-Server MCP `teamwork` menyelesaikan itu: semua sesi mendapat tool yang
-sama untuk (1) mengambil/melepas giliran lewat lock file bersama,
-(2) **mengecek sendiri** apakah device benar-benar masih dipegang —
-dengan empat sinyal sekaligus — sebelum mulai bekerja,
-(3) mengendalikan device lewat tool tap/swipe/drag/launch yang **terjaga**:
-ditolak otomatis bila device sedang dipegang sesi lain atau aktif
-disentuh, (4) membaca registry skill user-level yang terpasang, dan
-(5) membaca daftar plugin + MCP server yang terdaftar di config.
+Masalah klasiknya: sesi yang selesai bekerja sering **tidak kembali ke home
+screen** — aplikasinya (TikTok, Instagram, dll.) tertinggal di foreground.
+Sesi berikutnya yang hanya melihat foreground akan mengira device masih
+sibuk, padahal sesi sebelumnya sudah selesai.
 
-Tanpa dependensi. Node.js ≥ 18 saja. Transport stdio (JSON-RPC MCP).
+Server MCP `teamwork` menyelesaikan itu:
+
+1. **Antrean job FIFO** — sesi/agent mana pun mendaftar (`teamwork_enqueue`,
+   dapat ticket + posisi), menunggu gilirannya (`teamwork_wait_turn`), lalu
+   lock device diambil otomatis.
+2. **Deteksi "selesai tapi tertinggal"** — sesi lama yang aplikasinya masih
+   di layar tapi sudah lama tanpa input terdeteksi sebagai `free-idle`.
+3. **Selesai langsung HOME** — `teamwork_finish` melepas lock, keluar dari
+   antrean, dan mengirim HOME ke device. Giliran berikutnya selalu mulai
+   dari home screen.
+4. **Kontrol device terjaga** — tap/swipe/drag/launch hanya jalan bila kamu
+   pemegang lock atau device terbukti bebas; ditolak (dengan bukti) bila
+   dipegang sesi lain atau sedang aktif disentuh.
+5. **Registry** — daftar & isi skill user-level, daftar plugin dan MCP
+   server terdaftar di config.
+
+Engine-nya **Rust** (satu binary stdio, tanpa runtime Node). Format lock &
+folder state kompatibel dengan `cli.cjs` bawaan OpenCode
+(`~/.opencode/teamwork/locks/*.json`, TTL 15 menit), jadi CLI dan MCP bisa
+dipakai bergantian. Versi JS lama (`src/server.mjs`, v1.1.0) dipertahankan
+sebagai fallback di repo ini.
 
 ## Cara kerja (yang dimaksud "auto tau")
 
@@ -23,9 +37,9 @@ Tanpa dependensi. Node.js ≥ 18 saja. Transport stdio (JSON-RPC MCP).
 Sesi B mau pakai HP
         │
         ▼
-teamwork_peek / teamwork_wait_free
+teamwork_peek / teamwork_wait_free / teamwork_wait_turn
         │
-        ├─ Ada holder lock? ──ya──► BUSY-HOLDER  (tunggu / acquire antri)
+        ├─ Ada holder lock aktif? ──ya──► BUSY-HOLDER  (antre / tunggu)
         │
         ├─ Ada proses driver sesi lain? ──ya──► BUSY-ACTIVE
         │
@@ -37,14 +51,13 @@ teamwork_peek / teamwork_wait_free
                         └──► FREE-IDLE (sesi lama selesai, aplikasi tertinggal)
 ```
 
-Sinyal yang dipakai:
-
 | Sinyal | Sumber | Artinya |
 |---|---|---|
-| Holder lock | `~/.opencode/teamwork/locks/*.json` | Sesi lain memegang giliran secara eksplisit |
+| Holder lock | `~/.opencode/teamwork/locks/*.json` | Sesi lain memegang giliran (yang basi >15 mnt otomatis tidak menghalangi) |
+| Antrean job | `~/.opencode/teamwork/queue.json` | Ticket FIFO per resource; yang menunggu tampil di `teamwork_queue_status` |
 | Foreground | `dumpsys activity` → `topResumedActivity` | Aplikasi apa yang sedang di layar |
-| Idle input | `dumpsys power` → `mLastUserActivityTime` vs `/proc/uptime` | Sentuhan & input suntikan sama-sama menggerakkannya; tidak bergerak lama = tidak ada yang mengendalikan |
-| Driver proses | Proses host Windows (`screenrecord`, script record sesi lain) | Sesi lain sedang aktif menggerakkan HP dari PC ini |
+| Idle input | `dumpsys power` → `mLastUserActivityTime(excludingAttention)` vs `/proc/uptime` | Sentuhan & input suntikan sama-sama menggerakkannya |
+| Driver proses | Proses host (`screenrecord`, script record sesi lain) | Sesi lain sedang aktif menggerakkan HP dari PC ini |
 
 Penting: heuristik idle bisa tertipu oleh **manusia yang sedang hadir**
 (jeda menyentuh beberapa menit terlihat seperti idle). Karena itu skill
@@ -52,92 +65,80 @@ pendamping `device-turn` mewajibkan go-ahead eksplisit operator bila
 operator sedang chatting/aktif — heuristik tidak pernah mengalahkan
 instruksi manusia yang hadir.
 
-## Tools
+## Alur banyak job, satu device
 
-| Tool | Fungsi |
-|---|---|
-| `teamwork_status` | Mode teamwork, daftar holder per resource, snapshot device (foreground, idle, driver). Read-only. |
-| `teamwork_peek` | Snapshot device + verdict: `free` / `free-idle` / `busy-holder` / `busy-active` / `busy-grace` / `no-device` beserta alasannya. Read-only. |
-| `teamwork_acquire` | Ambil lock resource (default `device`), tunggu sampai bebas (default maks 900 dtk). TTL lock 15 menit, basi otomatis. |
-| `teamwork_release` | Lepas lock milik sendiri. Untuk `device`, ikut mengirim HOME ke HP agar sesi berikutnya mulai dari home screen. |
-| `teamwork_wait_free` | Blok sampai device bebas menurut sinyal-sinyal di atas, lalu return beserta bukti (`evidence`) poll terakhir. Read-only terhadap device (tidak pernah mengirim input). |
-
-### Kontrol device (terjaga)
-
-Semua tool kontrol wajib mengirim `owner` dan melewati guard yang sama:
-lolos bila `owner` memegang lock `device`, atau device terbukti bebas;
-ditolak terstruktur (`{refused: true, reason, evidence}`) bila dipegang
-sesi lain, tidak ada device, atau sedang aktif disentuh (verdict
-`busy-*`). Satu-satunya jalan pintas: `force: true`, khusus atas
-perintah eksplisit operator yang hadir.
-
-| Tool | Fungsi |
-|---|---|
-| `teamwork_tap` | Tap `(x, y)`. |
-| `teamwork_swipe` | Swipe `(x1,y1) → (x2,y2)`, durasi ms (default 600). |
-| `teamwork_drag` | Drag-and-drop (untuk slider/thumb), default 1200 ms. |
-| `teamwork_keyevent` | Keyevent dari allowlist: BACK, HOME, ENTER, APP_SWITCH, MENU, VOLUME_UP/DOWN, MUTE, DEL, TAB, ESCAPE, SPACE. |
-| `teamwork_launch` | Buka aplikasi (`package` wajib; `activity` opsional, default di-resolve ke launcher activity, fallback `monkey`). |
-| `teamwork_screenshot` | Screenshot PNG sebagai konten gambar MCP. Read-only, tanpa guard — hati-hati privasi layar pemilik. |
-| `teamwork_ui_dump` | UI hierarchy yang sudah di-parse: node berteks/deskripsi/klik + bounds + titik tengah. Untuk memetakan koordinat sebelum tap. Read-only. |
-
-### Skills & plugins (registry read-only)
-
-| Tool | Fungsi |
-|---|---|
-| `teamwork_skills_list` | Semua skill user-level: `~/.config/opencode/skills`, `~/.agents/skills`, `.opencode/skills` workspace — id, nama & deskripsi frontmatter, path `SKILL.md`. |
-| `teamwork_skill_get` | Isi satu skill berdasarkan id folder/nama. Dibatasi root yang dikenal + `realpath` (anti path traversal), maks 100.000 karakter. |
-| `teamwork_plugins_list` | Entri `plugins` di config global, nama MCP server terdaftar, dan file di folder `plugins` user/workspace. |
-| `teamwork_plugin_get` | Isi satu file plugin berdasarkan nama (dengan/tanpa ekstensi). |
-
-Format lock file sama persis dengan `cli.cjs` teamwork yang sudah ada
-(`{resource, owner, since, ttl}` di `~/.opencode/teamwork/locks/`), jadi
-MCP ini, CLI lama, dan skill `teamwork` bisa saling membaca state yang sama.
-
-## Pasang (global, semua sesi)
-
-Tambahkan ke konfigurasi global OpenCode (`~/.config/opencode/opencode.json`):
-
-```json
-{
-  "mcp": {
-    "teamwork": {
-      "type": "local",
-      "command": ["node", "/path/ke/teamwork-mcp/src/server.mjs"],
-      "enabled": true
-    }
-  }
-}
+```
+1. teamwork_enqueue {owner, agent, job}        → dapat ticket + posisi
+2. teamwork_wait_turn {ticket}                 → blok sampai giliranmu,
+                                                 lock diambil otomatis
+3. teamwork_tap / swipe / launch / ...         → terjaga oleh guard
+4. teamwork_finish {owner}                     → lepas lock + keluar antrean
+                                                 + HOME ke device
 ```
 
-Contoh lengkap ada di [`examples/opencode.snippet.json`](examples/opencode.snippet.json).
-Setelah itu **semua sesi baru** langsung punya tool `teamwork_*` — tidak
-perlu lagi script penunggu per workspace. Sesi yang sedang berjalan perlu
-di-restart/dibuat ulang untuk memuat MCP baru.
+`teamwork_acquire` tetap tersedia untuk giliran langsung (tanpa antrean),
+dan ia menghormati antrean: selama ada ticket lain di depanmu untuk
+resource yang sama, acquire menunggu.
 
-Variabel lingkungan (semua opsional):
+## Tools (21)
 
-- `TEAMWORK_HOME` — direktori state (default `~/.opencode/teamwork`)
-- `ADB` — path binary adb (default `adb` dari PATH)
-- `TEAMWORK_FREE_PKGS` — daftar package tambahan yang dianggap bebas, pisah koma
+| Tool | Fungsi |
+|---|---|
+| `teamwork_status` | Mode teamwork, holder, ukuran antrean, snapshot device. Read-only. |
+| `teamwork_peek` | Verdict device: `free` / `free-idle` / `busy-holder` / `busy-active` / `busy-grace` / `no-device` + alasannya. Read-only. |
+| `teamwork_acquire` | Ambil giliran langsung (antre bila perlu), TTL 15 menit. |
+| `teamwork_release` | Lepas giliran; untuk device langsung HOME (`home=true` default). |
+| `teamwork_finish` | Selesai kerja: lepas lock + keluar antrean + HOME. |
+| `teamwork_wait_free` | Blok sampai device bebas (termasuk deteksi free-idle). Read-only. |
+| `teamwork_enqueue` | Masuk antrean job FIFO, dapat ticket. |
+| `teamwork_wait_turn` | Tunggu ticket jadi giliran lalu lock diambil otomatis. |
+| `teamwork_queue_status` | Lihat antrean: posisi, owner, agent, job, lama menunggu. |
+| `teamwork_dequeue` | Keluar antrean (by ticket/owner). |
+| `teamwork_tap` / `teamwork_swipe` / `teamwork_drag` | Input sentuh terjaga guard. |
+| `teamwork_keyevent` | Keyevent dari allowlist (BACK, HOME, ENTER, dst.). |
+| `teamwork_launch` | Buka aplikasi by package (activity opsional). |
+| `teamwork_screenshot` | Screenshot PNG (gambar MCP). Read-only. |
+| `teamwork_ui_dump` | Hirarki UI ter-parse (teks/deskripsi/klik + bounds + titik tengah). Read-only. |
+| `teamwork_skills_list` / `teamwork_skill_get` | Registry skill user-level. |
+| `teamwork_plugins_list` / `teamwork_plugin_get` | Plugin config + MCP server terdaftar + file plugin. |
 
-## Alur pakai yang dianjurkan untuk tiap sesi
+## Semua agent, satu binary
 
-1. `teamwork_status` — lihat mode, holder, dan keadaan device.
-2. Bila perlu antrean eksplisit: `teamwork_acquire` device dengan nama
-   sesi sebagai `owner`. Di mode teamwork (`mode: true`) langkah ini wajib.
-3. Bila foreground sibuk: `teamwork_wait_free`. Sambil menunggu, kerjakan
-   hal lain yang tidak menyentuh device — menunggu bukan berhenti.
-4. Kerjakan tugas di device — pakai `teamwork_tap`/`swipe`/`drag`/`launch`
-   (guard otomatis), `teamwork_ui_dump` untuk memetakan layar, dan
-   `teamwork_screenshot` untuk melihat hasil.
-5. `teamwork_release` — lock lepas, HP kembali ke home screen.
+MCP itu protokol universal: daftarkan binary yang sama di config tiap
+agent. Snippet siap pakai ada di [`examples/`](examples/agents.md)
+(OpenCode, Claude Code, Codex, Hermes, Antigravity CLI, dan pola generik
+untuk omp/phi/agent MCP-stdio lain).
 
-## Pengembangan
+## Build
 
-```bash
-npm test          # smoke test stdio: initialize → tools/list (16 tool) → status/skills/plugins + guard tap
-node src/server.mjs   # jalan manual (menunggu JSON-RPC di stdin)
+Butuh Rust (rustup). Windows:
+
+```powershell
+cd rust
+cargo build --release
+# bila toolchain MSVC-mu tak punya Windows SDK, pakai GNU + MinGW:
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo +stable-x86_64-pc-windows-gnu build --release
 ```
 
-Lisensi MIT.
+Hasil: `rust/target/release/teamwork-mcp.exe` (statis, tanpa runtime).
+Salin ke tempat stabil, misalnya `~/.opencode/teamwork/bin/`, lalu
+daftarkan di config agent (lihat `examples/`).
+
+Smoke test:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test\smoke-rust.ps1
+```
+
+## Environment variables
+
+| Var | Fungsi |
+|---|---|
+| `TEAMWORK_HOME` | Folder state (default `~/.opencode/teamwork`) |
+| `ADB` | Path adb bila bukan `adb` di PATH |
+| `TEAMWORK_FREE_PKGS` | Package tambahan (koma) yang dianggap bebas |
+
+## Lisensi
+
+MIT

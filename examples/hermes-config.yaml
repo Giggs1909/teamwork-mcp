@@ -1,0 +1,6 @@
+# Tambahkan ke ~/.hermes/config.yaml (bagian mcp_servers)
+mcp_servers:
+  teamwork:
+    command: "C:/Users/Administrator/.opencode/teamwork/bin/teamwork-mcp.exe"
+    args: []
+    enabled: true

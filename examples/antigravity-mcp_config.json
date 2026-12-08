@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "teamwork": {
+      "command": "C:\\Users\\Administrator\\.opencode\\teamwork\\bin\\teamwork-mcp.exe",
+      "args": []
+    }
+  }
+}

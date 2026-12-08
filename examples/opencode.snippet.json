@@ -2,7 +2,7 @@
   "mcp": {
     "teamwork": {
       "type": "local",
-      "command": ["node", "/path/ke/teamwork-mcp/src/server.mjs"],
+      "command": ["C:\\Users\\Administrator\\.opencode\\teamwork\\bin\\teamwork-mcp.exe"],
       "enabled": true
     }
   }
