@@ -31,9 +31,9 @@ Merge-Into (Invoke-Round '{"jsonrpc":"2.0","id":7,"method":"tools/call","params"
 function Assert($cond, $msg) { if (-not $cond) { throw "FAIL: $msg" } else { "ok - $msg" } }
 
 Assert ($byId[1].result.serverInfo.version -eq "1.0.0") "versi 1.0.0 dibekukan (Rust murni)"
-Assert ($byId[2].result.tools.Count -eq 21) "21 tools terdaftar"
+Assert ($byId[2].result.tools.Count -eq 22) "22 tools terdaftar"
 $names = $byId[2].result.tools | ForEach-Object name
-foreach ($t in @("teamwork_enqueue", "teamwork_wait_turn", "teamwork_queue_status", "teamwork_finish", "teamwork_tap")) {
+foreach ($t in @("teamwork_turn", "teamwork_enqueue", "teamwork_wait_turn", "teamwork_queue_status", "teamwork_finish", "teamwork_tap")) {
   Assert ($names -contains $t) "tool ada: $t"
 }
 $st = $byId[3].result.content[0].text | ConvertFrom-Json

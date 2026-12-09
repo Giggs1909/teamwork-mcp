@@ -44,7 +44,7 @@ One Android phone is shared by many sessions from many AI agents; each session m
  │ OpenCode · Claude Code ·     │                            ▼
  │ Codex · Hermes · Antigravity │              ┌─────────────────────────┐
  └──────────────────────────────┘              │ teamwork-mcp (Rust      │
-         ▲                                     │ 21 tools)               │
+         ▲                                     │ 22 tools)               │
          │ tools/call                          └────┬───────────┬────────┘
          └──────────────────────────────────────────┘           │
                                             ┌───────────────────┴───────────────────┐
@@ -53,7 +53,7 @@ One Android phone is shared by many sessions from many AI agents; each session m
                               ├─ locks/<resource>.json  (15 min TTL)   ├─ dumpsys activity/power
                               ├─ queue.json             (FIFO, 30 min) ├─ input tap/swipe/keyevent
                               ├─ .fg-state.json         (fg stability) ├─ screencap / uiautomator
-                              └─ state.json             (mode on/off)  └─ am start / monkey
+                              └─ state.json             (legacy, ignored)  └─ am start / monkey
 ```
 
 Key design decisions:
@@ -92,24 +92,23 @@ Resulting verdicts:
 ## Multi-agent workflow
 
 ```
-1. teamwork_enqueue {owner, agent, job}     → ticket + queue position
-2. teamwork_wait_turn {ticket}              → blocks until your turn;
-                                              the lock is taken automatically
-3. teamwork_tap / swipe / launch / dump     → guard-checked (see below)
-4. teamwork_finish {owner}                  → release lock + leave queue
+1. teamwork_turn {owner, agent, job}        → queue + wait + auto-lock
+2. teamwork_tap / swipe / launch / dump     → guard-checked (see below)
+3. teamwork_finish {owner}                  → release lock + leave queue
                                               + HOME on the device
 ```
 
+Manual variant: `teamwork_enqueue` → `teamwork_wait_turn {ticket}` → work → `teamwork_finish`.
 Queue-free variant: `teamwork_acquire` → work → `teamwork_release`.
-`acquire` still respects the queue — while another ticket is ahead of you for the same resource, it waits.
+Both respect the queue — while another ticket is ahead of you for the same resource, they wait.
 
-**Control guard.** Control tools (`tap`, `swipe`, `drag`, `keyevent`, `launch`) only run when one of these holds: you hold the `device` lock, the device is provably free by verdict, or `force=true`. Otherwise the call is **refused with evidence** (verdict + snapshot) — it never silently touches someone else's screen. `force` is an operator override; use it only on explicit human instruction.
+**Control guard — ALWAYS ON, not a mode.** Control tools (`tap`, `swipe`, `drag`, `keyevent`, `launch`, `screenshot`, `ui_dump`) only run when one of these holds: you already hold the `device` lock, the device is provably free by verdict (the guard then auto-locks it for you), or `force=true`. Otherwise the call is **refused with evidence** (verdict + snapshot, holder and queue-ahead included) and `next: teamwork_turn` — it never silently touches someone else's screen. `force` is an operator override; use it only on explicit human instruction.
 
 ## Tools
 
 | Tool | Function | Nature |
 |---|---|---|
-| `teamwork_status` | Mode, holders, queue, device snapshot | read-only |
+| `teamwork_status` | Holders, queue, device snapshot | read-only |
 | `teamwork_peek` | Device verdict + reason + queue | read-only |
 | `teamwork_acquire` | Take a turn directly (queues if needed) | mutation |
 | `teamwork_release` | Release turn; device goes HOME (default) | mutation |
@@ -117,6 +116,7 @@ Queue-free variant: `teamwork_acquire` → work → `teamwork_release`.
 | `teamwork_wait_free` | Block until the device is free | read-only |
 | `teamwork_enqueue` | Join the FIFO queue, get a ticket | mutation |
 | `teamwork_wait_turn` | Wait for your turn; lock taken automatically | mutation |
+| `teamwork_turn` | One step: queue + wait + auto-lock | mutation |
 | `teamwork_queue_status` | Position, owner, agent, job, wait time per ticket | read-only |
 | `teamwork_dequeue` | Leave the queue (by ticket/owner) | mutation |
 | `teamwork_tap` | Tap (x,y) | guard-controlled |
@@ -124,8 +124,8 @@ Queue-free variant: `teamwork_acquire` → work → `teamwork_release`.
 | `teamwork_drag` | Drag-and-drop (slider/thumb) | guard-controlled |
 | `teamwork_keyevent` | Allowlisted BACK/HOME/ENTER/etc. | guard-controlled |
 | `teamwork_launch` | Launch an app by package (+optional activity) | guard-controlled |
-| `teamwork_screenshot` | PNG screenshot (MCP image) | read-only |
-| `teamwork_ui_dump` | Parsed UI hierarchy + bounds + center points | read-only |
+| `teamwork_screenshot` | PNG screenshot (MCP image) | guard-controlled |
+| `teamwork_ui_dump` | Parsed UI hierarchy + bounds + center points | guard-controlled |
 | `teamwork_skills_list` | All installed user-level skills | read-only |
 | `teamwork_skill_get` | One skill's content (known roots only, max 100k chars) | read-only |
 | `teamwork_plugins_list` | Config plugins + registered MCP servers + plugin files | read-only |
@@ -139,7 +139,7 @@ Verbose tools (`teamwork_peek`, `teamwork_status`, `teamwork_wait_free`, `teamwo
 
 | Variable | Default | Function |
 |---|---|---|
-| `TEAMWORK_HOME` | `~/.opencode/teamwork` | State folder: locks, queue, mode, foreground note |
+| `TEAMWORK_HOME` | `~/.opencode/teamwork` | State folder: locks, queue, foreground note |
 | `ADB` | `adb` (from PATH) | adb binary path when not on PATH |
 | `TEAMWORK_FREE_PKGS` | — | Extra packages (comma-separated) treated as free, e.g. a demo catalog app |
 | `TEAMWORK_COMPACT` | off | When set, all verbose replies are terse (token saving) — see [Compact mode](#compact-mode-token-saving) |
@@ -189,7 +189,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 ## Testing
 
 ```powershell
-# official smoke test (version, 21 tools, registries, isolated enqueue/dequeue)
+# official smoke test (version, 22 tools, registries, isolated enqueue/dequeue)
 powershell -ExecutionPolicy Bypass -File test\smoke-rust.ps1
 
 # with a binary at another path:
@@ -216,7 +216,7 @@ powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
 ## Security & privacy
 
 - **No network.** The server only talks to localhost (stdio) and to the device via adb. No telemetry, no update checks.
-- **`teamwork_screenshot` is not guard-checked** (read-only), but its content is the device owner's screen — treat it as sensitive data; never forward it to third parties.
+- **`teamwork_screenshot` and `teamwork_ui_dump` are guard-checked** — they need `owner` (or a provably free device, which the guard then locks for you). Their content is still the device owner's screen and private app data: treat it as sensitive, never forward it to third parties, and never quote private content (messages, social feeds) in replies.
 - **`force=true`** on control tools bypasses every turn check. It is an operator override, not a session shortcut.
 - The skill/plugin registries only read files inside known roots (`~/.config/opencode/skills`, `~/.agents/skills`, `.opencode/skills`, equivalent plugin folders) with `realpath` containment checks, capped at 100k characters per read.
 
@@ -229,6 +229,9 @@ The version is **frozen at 1.0.0**: subsequent stability fixes will not bump the
 State of 1.0.0:
 
 - **Pure Rust engine** (the JavaScript implementation was removed from the repo; the last JS code remains in git history) — one static stdio binary, no runtime.
+- **Locks are ALWAYS ON** — the guard no longer reads the old mode flag. While one session holds `device`, every other session (including ones opened later) is refused and must queue; a provably free device is auto-locked for the caller. `force` stays an operator override.
+- One-step `teamwork_turn` (queue + wait + auto-lock), and `screenshot`/`ui_dump` are now guard-checked too.
+- Heartbeat + dead-owner takeover: the lock heartbeat is refreshed on every guarded call; a lock left by a dead process is taken over after 180s, short-lived CLI locks stay safe for 3 minutes, normal TTL is 15 minutes.
 - Multi-agent FIFO job queue (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (release lock + queue + HOME), stale locks never block, `acquire` respects the queue.
 - `free-idle` detection (finished session left on screen) with foreground stability persisted across processes.
 - Two-track transport: sequential fast path + threaded waits; panics answered with `-32603`, malformed JSON with `-32700`; every adb/driver call time-bounded (peek 8s, drivers 3s + cache).

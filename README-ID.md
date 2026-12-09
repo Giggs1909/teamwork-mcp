@@ -43,7 +43,7 @@ Satu HP Android dipakai bergantian oleh banyak sesi dari banyak AI agent; job ti
  │ OpenCode · Claude Code ·     │                            ▼
  │ Codex · Hermes · Antigravity │              ┌─────────────────────────┐
  └──────────────────────────────┘              │ teamwork-mcp (Rust      │
-         ▲                                     │ 21 tools)               │
+         ▲                                     │ 22 tools)               │
          │ tools/call                          └────┬───────────┬────────┘
          └──────────────────────────────────────────┘           │
                                             ┌───────────────────┴───────────────────┐
@@ -52,7 +52,7 @@ Satu HP Android dipakai bergantian oleh banyak sesi dari banyak AI agent; job ti
                               ├─ locks/<resource>.json  (TTL 15 mnt)   ├─ dumpsys activity/power
                               ├─ queue.json             (FIFO, 30 mnt) ├─ input tap/swipe/keyevent
                               ├─ .fg-state.json         (stabilitas fg)├─ screencap / uiautomator
-                              └─ state.json             (mode on/off)  └─ am start / monkey
+                              └─ state.json             (legacy, diabaikan)  └─ am start / monkey
 ```
 
 Keputusan desain penting:
@@ -91,30 +91,33 @@ Verdict yang dihasilkan:
 ## Alur kerja multi-agent
 
 ```
-1. teamwork_enqueue {owner, agent, job}     → ticket + posisi antrean
-2. teamwork_wait_turn {ticket}              → blok sampai giliranmu;
-                                              lock diambil otomatis
-3. teamwork_tap / swipe / launch / dump     → terjaga guard (lihat bawah)
-4. teamwork_finish {owner}                  → lepas lock + keluar antrean
+1. teamwork_turn {owner, agent, job}        → antre + tunggu + lock otomatis
+2. teamwork_tap / swipe / launch / dump     → terjaga guard (lihat bawah)
+3. teamwork_finish {owner}                  → lepas lock + keluar antrean
                                               + HOME ke device
 ```
 
-Varian tanpa antrean: `teamwork_acquire` → bekerja → `teamwork_release`.
-`acquire` tetap menghormati antrean — selama ada ticket lain di depanmu
-untuk resource yang sama, ia menunggu.
+Varian manual (kalau mau memegang giliran lebih lama): `teamwork_enqueue`
+→ `teamwork_wait_turn {ticket}` → bekerja → `teamwork_finish`. Atau
+`teamwork_acquire` → bekerja → `teamwork_release`; `acquire` tetap
+menghormati antrean.
 
-**Guard kontrol.** Tool pengendali (`tap`, `swipe`, `drag`, `keyevent`,
-`launch`) hanya berjalan bila salah satu benar: kamu pemegang lock
-`device`, device terbukti bebas menurut verdict, atau `force=true`.
-Selain itu panggilan **ditolak dengan bukti** (verdict + snapshot) —
-tidak pernah diam-diam menyentuh layar orang. `force` adalah override
-operator; pakai hanya atas perintah eksplisit manusia.
+**Guard kontrol — SELALU AKTIF, bukan mode.** Tool pengendali (`tap`,
+`swipe`, `drag`, `keyevent`, `launch`, `screenshot`, `ui_dump`) hanya
+berjalan bila salah satu benar: kamu pemegang lock `device`, device
+terbukti bebas menurut verdict (guard lalu **mengambil lock otomatis**
+untukmu), atau `force=true`. Bila sesi lain memegang device, atau ada
+ticket lain di depanmu dalam antrean, panggilan **ditolak dengan bukti**
+(verdict + holder + snapshot) dan `next: teamwork_turn` — sesi itu dan
+semua sesi berikutnya wajib menunggu. Tidak pernah diam-diam menyentuh
+layar orang. `force` adalah override operator; pakai hanya atas perintah
+eksplisit manusia.
 
 ## Tools
 
 | Tool | Fungsi | Sifat |
 |---|---|---|
-| `teamwork_status` | Mode, holder, antrean, snapshot device | read-only |
+| `teamwork_status` | Holder, antrean, snapshot device | read-only |
 | `teamwork_peek` | Verdict device + alasan + antrean | read-only |
 | `teamwork_acquire` | Ambil giliran langsung (antre bila perlu) | mutasi |
 | `teamwork_release` | Lepas giliran; device langsung HOME (default) | mutasi |
@@ -122,6 +125,7 @@ operator; pakai hanya atas perintah eksplisit manusia.
 | `teamwork_wait_free` | Blok sampai device bebas | read-only |
 | `teamwork_enqueue` | Masuk antrean FIFO, dapat ticket | mutasi |
 | `teamwork_wait_turn` | Tunggu giliran, lock diambil otomatis | mutasi |
+| `teamwork_turn` | Satu langkah: antre + tunggu + lock otomatis | mutasi |
 | `teamwork_queue_status` | Posisi, owner, agent, job, lama menunggu tiap ticket | read-only |
 | `teamwork_dequeue` | Keluar antrean (by ticket/owner) | mutasi |
 | `teamwork_tap` | Tap (x,y) | terkontrol guard |
@@ -129,8 +133,8 @@ operator; pakai hanya atas perintah eksplisit manusia.
 | `teamwork_drag` | Drag-and-drop (slider/thumb) | terkontrol guard |
 | `teamwork_keyevent` | BACK/HOME/ENTER/dll. dari allowlist | terkontrol guard |
 | `teamwork_launch` | Buka aplikasi by package (+activity opsional) | terkontrol guard |
-| `teamwork_screenshot` | Screenshot PNG (gambar MCP) | read-only |
-| `teamwork_ui_dump` | Hirarki UI ter-parse + bounds + titik tengah | read-only |
+| `teamwork_screenshot` | Screenshot PNG (gambar MCP) | terkontrol guard |
+| `teamwork_ui_dump` | Hirarki UI ter-parse + bounds + titik tengah | terkontrol guard |
 | `teamwork_skills_list` | Semua skill user-level terpasang | read-only |
 | `teamwork_skill_get` | Isi satu skill (dibatasi root dikenal, maks 100 rb karakter) | read-only |
 | `teamwork_plugins_list` | Plugin config + MCP server + file plugin | read-only |
@@ -153,7 +157,7 @@ tidak ikut terkirim.
 
 | Variabel | Default | Fungsi |
 |---|---|---|
-| `TEAMWORK_HOME` | `~/.opencode/teamwork` | Folder state: lock, antrean, mode, catatan foreground |
+| `TEAMWORK_HOME` | `~/.opencode/teamwork` | Folder state: lock, antrean, catatan foreground |
 | `ADB` | `adb` (dari PATH) | Path binary adb bila tidak di PATH |
 | `TEAMWORK_FREE_PKGS` | — | Package tambahan (pisah koma) yang dianggap bebas, mis. app catalog demo |
 | `TEAMWORK_COMPACT` | nonaktif | Bila diset, semua balasan verbose otomatis ringkas (hemat token) — lihat [Mode compact](#mode-compact-hemat-token) |
@@ -204,7 +208,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 ## Pengujian
 
 ```powershell
-# smoke test resmi (versi, 21 tool, registry, enqueue/dequeue terisolasi)
+# smoke test resmi (versi, 22 tool, registry, enqueue/dequeue terisolasi)
 powershell -ExecutionPolicy Bypass -File test\smoke-rust.ps1
 
 # pakai binary di path lain:
@@ -231,7 +235,7 @@ powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
 ## Keamanan & privasi
 
 - **Tidak ada jaringan.** Server hanya berbicara ke localhost (stdio) dan ke device lewat adb. Tidak ada telemetri, tidak ada update-check.
-- **`teamwork_screenshot` tidak dijaga guard** (read-only), tetapi isinya layar pemilik device — perlakukan sebagai data sensitif; jangan teruskan ke pihak ketiga.
+- **`teamwork_screenshot` dan `teamwork_ui_dump` terjaga guard** — sama seperti tool kontrol lain, keduanya butuh `owner` pemegang giliran (atau device terbukti bebas, yang membuat guard mengambil lock otomatis). Isinya tetap layar pemilik device: perlakukan sebagai data sensitif; jangan teruskan ke pihak ketiga.
 - **`force=true`** pada tool kontrol melewati semua pemeriksaan giliran. Itu override operator, bukan jalan pintas sesi.
 - Registry skill/plugin hanya membaca file di dalam root yang dikenal (`~/.config/opencode/skills`, `~/.agents/skills`, `.opencode/skills`, folder plugin setara) dengan pemeriksaan containment `realpath`, dibatasi 100 rb karakter per baca.
 
@@ -244,6 +248,9 @@ Versi **dibekukan di 1.0.0**: perbaikan stabilitas berikutnya tidak menaikkan no
 Keadaan 1.0.0:
 
 - Engine **Rust murni** (implementasi JavaScript dihapus dari repo; kode JS terakhir tetap ada di riwayat git) — satu binary stdio statis, tanpa runtime.
+- **Lock SELALU AKTIF** — guard tidak lagi membaca mode pill: selama ada holder `device`, semua sesi lain (termasuk sesi yang baru dibuka) ditolak dan harus antre; bila device terbukti bebas, guard mengambil lock otomatis untuk pemanggil.
+- **`teamwork_turn`** — satu langkah antre + tunggu + lock; tool kontrol `screenshot` dan `ui_dump` kini ikut dijaga (butuh `owner`/`force`).
+- **Heartbeat + pemulihan pemilik mati** — holder diperbarui tiap panggilan terjaga; lock milik proses yang sudah mati diambil alih setelah 180 dtk (lock CLI yang berumur pendek tetap aman 3 menit), TTL normal tetap 15 menit.
 - Antrean job FIFO multi-agent (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (lepas lock + antrean + HOME), lock basi tidak menghalangi, `acquire` menghormati antrean.
 - Deteksi `free-idle` (sesi selesai tapi tertinggal di layar) dengan stabilitas foreground persisten antar-proses.
 - Transport dua jalur: operasi cepat sekuensial, panggilan tunggu di thread sendiri; panic dibalas `-32603`, JSON rusak `-32700`; semua panggilan adb/driver ber-timeout (peek 8 dtk, driver 3 dtk + cache).
