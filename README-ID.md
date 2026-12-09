@@ -79,7 +79,7 @@ Verdict yang dihasilkan:
 
 | Verdict | Syarat | Arti |
 |---|---|---|
-| `free` | Foreground launcher/systemui (paket home dideteksi via `resolve-activity`, termasuk Lawnchair/Niagara dll.) | Device bebas |
+| `free` | Foreground launcher/home. Paket home di-resolve berlapis: `cmd package resolve-activity` → `cmd shortcut get-default-launcher` → `pm resolve-activity` (cache 60 dtk), plus heuristik activity (`launcher`/`home`/`.Home`), jadi launcher bawaan maupun pihak ketiga (Lawnchair/Niagara/dll.) terbaca `free` | Device bebas |
 | `free-idle` | Stabil ≥60 dtk **dan** idle ≥180 dtk **dan** tanpa holder/driver | Sesi sebelumnya selesai, aplikasinya tertinggal |
 | `busy-holder` | Ada holder lock aktif | Tunggu / antre |
 | `busy-active` | Ada driver lain, atau input <30 dtk lalu | Ada yang sedang menyentuh |
@@ -149,9 +149,17 @@ foreground + idle + stabilitas + owner saja, tanpa snapshot penuh,
 entri antrean ramping, dan `skills_list` hanya id+nama. Set env
 `TEAMWORK_COMPACT=1` di konfigurasi MCP agent-mu untuk membuat mode ini
 default di semua tool — termasuk bukti (evidence) pada penolakan guard.
-Perbandingan terukur di smoke test: peek 203 vs 335 karakter; pada
+Perbandingan terukur di smoke test: peek 178 vs 281 karakter; pada
 `skills_list` (116 skill) hematnya berlipat-lipat karena deskripsi panjang
 tidak ikut terkirim.
+
+### Rekomendasi hemat token
+
+- Set `TEAMWORK_COMPACT=1` sekali di config agent; jangan kirim `compact:true` berulang.
+- Pakai `teamwork_turn` (satu panggilan: antre + tunggu + lock), bukan `enqueue` lalu `wait_turn` (dua panggilan).
+- Satu `teamwork_peek` cukup untuk memutuskan; jangan polling — biarkan `teamwork_turn`/`teamwork_wait_free` yang menunggu (blocking, nol token tambahan selama menunggu).
+- `teamwork_ui_dump` hanya saat butuh koordinat; kalau sudah punya koordinat, langsung `tap`. Ambil `screenshot` hanya bila perlu melihat layar.
+- Tutup giliran dengan `teamwork_finish`; jangan biarkan lock menggantung sampai TTL.
 
 ## Konfigurasi
 
@@ -253,7 +261,7 @@ Keadaan 1.0.0:
 - **Heartbeat + pemulihan pemilik mati** — holder diperbarui tiap panggilan terjaga; lock milik proses yang sudah mati diambil alih setelah 180 dtk (lock CLI yang berumur pendek tetap aman 3 menit), TTL normal tetap 15 menit.
 - Antrean job FIFO multi-agent (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (lepas lock + antrean + HOME), lock basi tidak menghalangi, `acquire` menghormati antrean.
 - Deteksi `free-idle` (sesi selesai tapi tertinggal di layar) dengan stabilitas foreground persisten antar-proses.
-- Deteksi launcher generik: paket home di-resolve via `cmd package resolve-activity` (cache 60 dtk) sehingga Lawnchair/Niagara/launcher pihak ketiga langsung `free`, bukan menunggu jendela stabil 60 dtk.
+- Deteksi launcher tahan-gagal: paket home di-resolve berlapis (`cmd package resolve-activity` → `cmd shortcut get-default-launcher` → `pm resolve-activity`, cache 60 dtk) ditambah heuristik nama activity (`launcher`/`home`/`.Home`), jadi launcher bawaan maupun pihak ketiga langsung `free` tanpa menunggu jendela stabil 60 dtk.
 - Transport dua jalur: operasi cepat sekuensial, panggilan tunggu di thread sendiri; panic dibalas `-32603`, JSON rusak `-32700`; semua panggilan adb/driver ber-timeout (peek 8 dtk, driver 3 dtk + cache).
 - Mode compact hemat token (`compact` per panggilan / env `TEAMWORK_COMPACT=1`), termasuk registry skill/plugin dan kontrol device berjaga guard.
 - Penulisan state atomik dengan nama temp unik per proses/thread; file temp UI dump unik per panggilan; kunci antrean kini menunggu sampai terambil (file basi dicuri otomatis) — tidak pernah lanjut tanpa kunci.

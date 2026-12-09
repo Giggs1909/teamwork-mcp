@@ -471,28 +471,27 @@ fn home_package() -> Option<String> {
             return if g.0.is_empty() { None } else { Some(g.0.clone()) };
         }
     }
-    let pkg = run_adb_timeout(
-        &[
-            "shell",
-            "cmd",
-            "package",
-            "resolve-activity",
-            "--brief",
-            "-a",
-            "android.intent.action.MAIN",
-            "-c",
-            "android.intent.category.HOME",
-        ],
-        Duration::from_secs(5),
-    )
-    .ok()
-    .and_then(|buf| {
-        String::from_utf8_lossy(&buf)
-            .split_whitespace()
-            .find_map(|tok| extract_component(tok))
-            .map(|(p, _)| p)
-    })
-    .unwrap_or_default();
+    // Berlapis: tiap metode dicoba sampai ada yang menjawab, supaya tidak gagal
+    // di ROM apa pun (bawaan maupun launcher pihak ketiga).
+    let probes: [&[&str]; 3] = [
+        &["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"],
+        &["shell", "cmd", "shortcut", "get-default-launcher"],
+        &["shell", "pm", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"],
+    ];
+    let mut pkg = String::new();
+    for probe in probes {
+        let Ok(buf) = run_adb_timeout(probe, Duration::from_secs(5)) else { continue };
+        let text = String::from_utf8_lossy(&buf);
+        for tok in text.split_whitespace() {
+            if let Some((p, _)) = extract_component(tok) {
+                pkg = p;
+                break;
+            }
+        }
+        if !pkg.is_empty() {
+            break;
+        }
+    }
     if let Ok(mut g) = cache.lock() {
         g.0 = pkg.clone();
         g.1 = Instant::now();
@@ -502,6 +501,12 @@ fn home_package() -> Option<String> {
     } else {
         Some(pkg)
     }
+}
+// Heuristik nama activity: launcher pihak ketiga sering tidak mengandung kata
+// "launcher" di nama paket, tapi activity-nya tetap bernama Launcher/Home.
+fn activity_is_homeish(activity: &str) -> bool {
+    let a = activity.to_ascii_lowercase();
+    a.contains("launcher") || a.contains("homeactivity") || a.ends_with(".home") || a.contains("homescreen")
 }
 fn is_free_pkg(pkg: &str) -> bool {
     let lower = pkg.to_ascii_lowercase();
@@ -714,10 +719,10 @@ fn verdict_of(
             ),
         );
     }
-    if is_free_pkg(&device.package) {
+    if is_free_pkg(&device.package) || activity_is_homeish(&device.activity) {
         return (
             "free".into(),
-            "foreground launcher/systemui — device bebas".into(),
+            "foreground launcher/home — device bebas".into(),
         );
     }
     if device.stable_sec >= 60 && device.idle_sec >= idle_free_sec {

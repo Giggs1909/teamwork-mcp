@@ -80,7 +80,7 @@ Resulting verdicts:
 
 | Verdict | Condition | Meaning |
 |---|---|---|
-| `free` | Foreground is launcher/systemui (home package resolved via `resolve-activity`, covers Lawnchair/Niagara etc.) | Device is free |
+| `free` | Foreground is launcher/home. The home package is resolved in layers: `cmd package resolve-activity` → `cmd shortcut get-default-launcher` → `pm resolve-activity` (60s cache), plus an activity-name heuristic (`launcher`/`home`/`.Home`), so built-in and third-party launchers (Lawnchair/Niagara etc.) read as `free` | Device is free |
 | `free-idle` | Stable ≥60s **and** idle ≥180s **and** no holder/driver | Previous session finished, its app was left behind |
 | `busy-holder` | An active lock holder exists | Wait / queue |
 | `busy-active` | Another driver exists, or input <30s ago | Someone is touching it right now |
@@ -133,7 +133,15 @@ Both respect the queue — while another ticket is ahead of you for the same res
 
 ## Compact mode (token saving)
 
-Verbose tools (`teamwork_peek`, `teamwork_status`, `teamwork_wait_free`, `teamwork_wait_turn`, `teamwork_queue_status`, `teamwork_skills_list`) accept `compact: true` for terse replies: verdict + foreground + idle + stability + owners only, no full snapshot, slim queue entries, and `skills_list` returns id+name only. Set env `TEAMWORK_COMPACT=1` in your agent's MCP configuration to make this the default for every tool — including guard-refusal evidence. Measured in the smoke test: peek 203 vs 335 characters; on `skills_list` (116 skills) the saving is many-fold because long descriptions are never sent.
+Verbose tools (`teamwork_peek`, `teamwork_status`, `teamwork_wait_free`, `teamwork_wait_turn`, `teamwork_queue_status`, `teamwork_skills_list`) accept `compact: true` for terse replies: verdict + foreground + idle + stability + owners only, no full snapshot, slim queue entries, and `skills_list` returns id+name only. Set env `TEAMWORK_COMPACT=1` in your agent's MCP configuration to make this the default for every tool — including guard-refusal evidence. Measured in the smoke test: peek 178 vs 281 characters; on `skills_list` (116 skills) the saving is many-fold because long descriptions are never sent.
+
+### Token-saving recommendations
+
+- Set `TEAMWORK_COMPACT=1` once in your agent's config — do not resend `compact: true` on every call.
+- Prefer `teamwork_turn` (one call: queue + wait + lock) over `enqueue` then `wait_turn` (two calls).
+- One `teamwork_peek` is enough before you start; never poll in a loop — let `teamwork_turn`/`teamwork_wait_free` block until the device is actually free.
+- Call `teamwork_ui_dump` only when you need coordinates, then tap directly; call `teamwork_screenshot` only when you must see the screen.
+- Always close with `teamwork_finish` instead of letting the lock run out its 15-minute TTL.
 
 ## Configuration
 
@@ -234,7 +242,7 @@ State of 1.0.0:
 - Heartbeat + dead-owner takeover: the lock heartbeat is refreshed on every guarded call; a lock left by a dead process is taken over after 180s, short-lived CLI locks stay safe for 3 minutes, normal TTL is 15 minutes.
 - Multi-agent FIFO job queue (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (release lock + queue + HOME), stale locks never block, `acquire` respects the queue.
 - `free-idle` detection (finished session left on screen) with foreground stability persisted across processes.
-- Generic launcher detection: the home package is resolved via `cmd package resolve-activity` (60s cache), so third-party launchers such as Lawnchair/Niagara read as `free` immediately instead of waiting out the 60s stability window.
+- Fail-safe launcher detection: the home package is resolved in layers (`cmd package resolve-activity` → `cmd shortcut get-default-launcher` → `pm resolve-activity`, 60s cache) plus an activity-name heuristic (`launcher`/`home`/`.Home`), so built-in and third-party launchers read as `free` immediately instead of waiting out the 60s stability window.
 - Two-track transport: sequential fast path + threaded waits; panics answered with `-32603`, malformed JSON with `-32700`; every adb/driver call time-bounded (peek 8s, drivers 3s + cache).
 - Token-saving compact mode (`compact` per call / env `TEAMWORK_COMPACT=1`), plus skill/plugin registries and guard-checked device control.
 - Atomic state writes with per-process/thread unique temp names; per-call unique UI-dump temp files; the queue lock now waits until acquired (stale files are stolen automatically) — it never proceeds unlocked.
