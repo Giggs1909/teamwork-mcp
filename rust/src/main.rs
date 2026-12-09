@@ -462,9 +462,54 @@ fn adb_home() -> bool {
     run_adb(&["shell", "input", "keyevent", "HOME"]).is_ok()
 }
 
+fn home_package() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(String, Instant)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((String::new(), Instant::now())));
+    if let Ok(g) = cache.lock() {
+        if g.1.elapsed() < Duration::from_secs(60) {
+            return if g.0.is_empty() { None } else { Some(g.0.clone()) };
+        }
+    }
+    let pkg = run_adb_timeout(
+        &[
+            "shell",
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        ],
+        Duration::from_secs(5),
+    )
+    .ok()
+    .and_then(|buf| {
+        String::from_utf8_lossy(&buf)
+            .split_whitespace()
+            .find_map(|tok| extract_component(tok))
+            .map(|(p, _)| p)
+    })
+    .unwrap_or_default();
+    if let Ok(mut g) = cache.lock() {
+        g.0 = pkg.clone();
+        g.1 = Instant::now();
+    }
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg)
+    }
+}
 fn is_free_pkg(pkg: &str) -> bool {
     let lower = pkg.to_ascii_lowercase();
-    if lower.contains("launcher") || pkg == "com.android.systemui" {
+    if lower.contains("launcher")
+        || lower.contains("lawnchair")
+        || pkg == "com.android.systemui"
+        || home_package().as_deref() == Some(pkg)
+    {
         return true;
     }
     if let Ok(extra) = std::env::var("TEAMWORK_FREE_PKGS") {

@@ -79,7 +79,7 @@ Verdict yang dihasilkan:
 
 | Verdict | Syarat | Arti |
 |---|---|---|
-| `free` | Foreground launcher/systemui | Device bebas |
+| `free` | Foreground launcher/systemui (paket home dideteksi via `resolve-activity`, termasuk Lawnchair/Niagara dll.) | Device bebas |
 | `free-idle` | Stabil ≥60 dtk **dan** idle ≥180 dtk **dan** tanpa holder/driver | Sesi sebelumnya selesai, aplikasinya tertinggal |
 | `busy-holder` | Ada holder lock aktif | Tunggu / antre |
 | `busy-active` | Ada driver lain, atau input <30 dtk lalu | Ada yang sedang menyentuh |
@@ -253,6 +253,7 @@ Keadaan 1.0.0:
 - **Heartbeat + pemulihan pemilik mati** — holder diperbarui tiap panggilan terjaga; lock milik proses yang sudah mati diambil alih setelah 180 dtk (lock CLI yang berumur pendek tetap aman 3 menit), TTL normal tetap 15 menit.
 - Antrean job FIFO multi-agent (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (lepas lock + antrean + HOME), lock basi tidak menghalangi, `acquire` menghormati antrean.
 - Deteksi `free-idle` (sesi selesai tapi tertinggal di layar) dengan stabilitas foreground persisten antar-proses.
+- Deteksi launcher generik: paket home di-resolve via `cmd package resolve-activity` (cache 60 dtk) sehingga Lawnchair/Niagara/launcher pihak ketiga langsung `free`, bukan menunggu jendela stabil 60 dtk.
 - Transport dua jalur: operasi cepat sekuensial, panggilan tunggu di thread sendiri; panic dibalas `-32603`, JSON rusak `-32700`; semua panggilan adb/driver ber-timeout (peek 8 dtk, driver 3 dtk + cache).
 - Mode compact hemat token (`compact` per panggilan / env `TEAMWORK_COMPACT=1`), termasuk registry skill/plugin dan kontrol device berjaga guard.
 - Penulisan state atomik dengan nama temp unik per proses/thread; file temp UI dump unik per panggilan; kunci antrean kini menunggu sampai terambil (file basi dicuri otomatis) — tidak pernah lanjut tanpa kunci.

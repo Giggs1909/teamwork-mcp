@@ -80,7 +80,7 @@ Resulting verdicts:
 
 | Verdict | Condition | Meaning |
 |---|---|---|
-| `free` | Foreground is launcher/systemui | Device is free |
+| `free` | Foreground is launcher/systemui (home package resolved via `resolve-activity`, covers Lawnchair/Niagara etc.) | Device is free |
 | `free-idle` | Stable ≥60s **and** idle ≥180s **and** no holder/driver | Previous session finished, its app was left behind |
 | `busy-holder` | An active lock holder exists | Wait / queue |
 | `busy-active` | Another driver exists, or input <30s ago | Someone is touching it right now |
@@ -234,6 +234,7 @@ State of 1.0.0:
 - Heartbeat + dead-owner takeover: the lock heartbeat is refreshed on every guarded call; a lock left by a dead process is taken over after 180s, short-lived CLI locks stay safe for 3 minutes, normal TTL is 15 minutes.
 - Multi-agent FIFO job queue (`enqueue`/`wait_turn`/`queue_status`/`dequeue`), `teamwork_finish` (release lock + queue + HOME), stale locks never block, `acquire` respects the queue.
 - `free-idle` detection (finished session left on screen) with foreground stability persisted across processes.
+- Generic launcher detection: the home package is resolved via `cmd package resolve-activity` (60s cache), so third-party launchers such as Lawnchair/Niagara read as `free` immediately instead of waiting out the 60s stability window.
 - Two-track transport: sequential fast path + threaded waits; panics answered with `-32603`, malformed JSON with `-32700`; every adb/driver call time-bounded (peek 8s, drivers 3s + cache).
 - Token-saving compact mode (`compact` per call / env `TEAMWORK_COMPACT=1`), plus skill/plugin registries and guard-checked device control.
 - Atomic state writes with per-process/thread unique temp names; per-call unique UI-dump temp files; the queue lock now waits until acquired (stale files are stolen automatically) — it never proceeds unlocked.
