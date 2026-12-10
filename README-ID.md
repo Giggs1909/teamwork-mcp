@@ -253,6 +253,8 @@ powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
 
 Versi **dibekukan di 1.0.0**: perbaikan stabilitas berikutnya tidak menaikkan nomor versi sampai dinyatakan stabil. (Nomor 2.x/3.0.0 dari iterasi pengembangan awal ditarik kembali ke 1.0.0; riwayat commit tetap utuh di git.)
 
+- **Hak device tidak lagi menggantung (fix livelock)**: tiket di depan antrean kini bisa mengunci device juga saat verdict `busy-grace` yang tenang — idle ≥ 30 dtk dan foreground stabil ≥ 60 dtk. Sebelumnya lock hanya bisa diambil pada verdict `free`/`free-idle`, jadi aplikasi apa pun yang tertinggal di foreground (termasuk aplikasi target sesi itu sendiri) yang disentuh berkala bisa membuat tiket di depan menunggu selamanya. `busy-active` (device baru disentuh / driver sesi lain jalan) dan `no-device` tetap terblokir (fail-closed).
+
 Keadaan 1.0.0:
 
 - Engine **Rust murni** (implementasi JavaScript dihapus dari repo; kode JS terakhir tetap ada di riwayat git) — satu binary stdio statis, tanpa runtime.

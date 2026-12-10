@@ -1387,7 +1387,24 @@ fn wait_turn_job(
                 .unwrap_or("")
                 .to_string();
             was_idle = v == "free-idle";
-            device_ok = v == "free" || v == "free-idle";
+            // Front-of-queue boleh mengunci juga saat busy-grace yang tenang
+            // (idle >= 30 dtk & foreground stabil >= 60 dtk): tanpa ini, tiket
+            // di depan bisa menggantung selamanya bila aplikasi apa pun (termasuk
+            // aplikasi target sesi itu sendiri) yang tertinggal di foreground
+            // dan idle tak pernah mencapai 180 dtk. busy-active (baru disentuh
+            // < 30 dtk / driver lain jalan) dan no-device tetap terblokir.
+            let (idle_sec, stable_sec) = snap
+                .get("device")
+                .map(|d| {
+                    (
+                        d.get("idleSec").and_then(|x| x.as_i64()).unwrap_or(-1),
+                        d.get("stableSec").and_then(|x| x.as_i64()).unwrap_or(0),
+                    )
+                })
+                .unwrap_or((-1, 0));
+            device_ok = v == "free"
+                || v == "free-idle"
+                || (v == "busy-grace" && idle_sec >= 30 && stable_sec >= 60);
             if !(front && holder_free && device_ok) {
                 snap_evidence = if compact {
                     mini_from_snapshot(&snap)

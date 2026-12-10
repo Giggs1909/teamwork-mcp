@@ -234,6 +234,8 @@ powershell -ExecutionPolicy Bypass -File test\queue-concurrency.ps1
 
 The version is **frozen at 1.0.0**: subsequent stability fixes will not bump the version number until the release is declared stable. (The 2.x/3.0.0 numbers from early development iterations were pulled back to 1.0.0; git history is intact.)
 
+- **Device rights no longer hang (livelock fix)**: the front-of-queue ticket can now also lock the device on a calm `busy-grace` verdict — idle ≥ 30 s and foreground stable ≥ 60 s. Previously the lock could only be taken on `free`/`free-idle`, so any app left in the foreground (including the session's own target app) that gets touched periodically could leave the front ticket waiting forever. `busy-active` (device recently touched / another session's driver running) and `no-device` stay blocked (fail-closed).
+
 State of 1.0.0:
 
 - **Pure Rust engine** (the JavaScript implementation was removed from the repo; the last JS code remains in git history) — one static stdio binary, no runtime.
